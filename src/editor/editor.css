@@ -1,0 +1,65 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: #0e0f14;
+  color: #e8e8ec;
+}
+
+.app-shell {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.sidebar {
+  border-right: 1px solid #242631;
+  padding: 16px;
+  overflow-y: auto;
+  background: #12141c;
+}
+
+.sidebar h2 { margin: 0 0 4px; font-size: 18px; letter-spacing: .02em; }
+.peer-info { margin: 0 0 16px; font-family: ui-monospace, monospace; font-size: 11px; color: #7d8294; word-break: break-all; }
+
+.panel { margin-bottom: 20px; }
+.panel h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; color: #9aa0b4; letter-spacing: .04em; }
+
+.row { display: flex; gap: 6px; margin-bottom: 8px; }
+.row input { flex: 1; min-width: 0; padding: 6px 8px; border-radius: 6px; border: 1px solid #2c2f3c; background: #171923; color: inherit; font-size: 13px; }
+.row input:focus { outline: 1px solid #4c5aff; }
+
+button {
+  cursor: pointer; border-radius: 6px; border: 1px solid #2c2f3c; background: #1b1e2a; color: #e2e2ea; padding: 6px 10px; font-size: 13px;
+}
+button.danger { border-color: #5a3040; }
+button:hover { filter: brightness(1.15); }
+
+.session-list, .peer-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.session-list li { display: flex; align-items: center; gap: 6px; }
+.session-list li.active button { border-color: #4c5aff; }
+.session-list .mono, .peer-list .mono { font-family: ui-monospace, monospace; font-size: 11px; color: #abb1c4; }
+.peer-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+
+.dot { width: 8px; height: 8px; border-radius: 50%; background: #5b6274; flex: none; }
+.dot.online { background: #37c96a; box-shadow: 0 0 6px #37c96a; }
+.dot.offline { background: #5b6274; }
+.status { color: #7d8294; margin-left: auto; }
+
+.empty { color: #666b7c; font-size: 12px; }
+
+.editor-pane { display: flex; flex-direction: column; overflow: hidden; }
+.toolbar { display: flex; gap: 6px; align-items: center; padding: 8px 12px; border-bottom: 1px solid #242631; background: #151721; }
+.toolbar button { padding: 4px 10px; font-weight: 600; min-width: 34px; }
+
+.tiptap-editor { flex: 1; overflow-y: auto; padding: 24px 32px; }
+.editor-content { outline: none; white-space: pre-wrap; word-wrap: break-word; min-height: 100%; }
+.editor-content p { margin: 0 0 8px; }
+
+.empty { padding: 24px; color: #7d8294; }

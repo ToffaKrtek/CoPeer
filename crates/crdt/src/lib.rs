@@ -173,6 +173,31 @@ impl Document {
         self.updates_since(before)
     }
 
+    /// Full-content replace: clear the document then insert `text` with `attrs`.
+    ///
+    /// Used by the frontend adapter when a precise delta is hard to form
+    /// (task 6.2). Returns a single Loro update covering both the delete and
+    /// the insert (idempotent under replication).
+    pub fn set_text(&self, text: &str, attrs: &Attrs) -> Result<Vec<u8>> {
+        let before = self.inner.oplog_vv();
+        let len = self.len();
+        if len > 0 {
+            self.text
+                .delete(0, len)
+                .map_err(|e| anyhow!("set_text clear: {e}"))?;
+        }
+        if !text.is_empty() {
+            self.text
+                .insert(0, text)
+                .map_err(|e| anyhow!("set_text insert: {e}"))?;
+            if !attrs.is_empty() {
+                let end = text.chars().count();
+                self.mark_range(0, end, attrs)?;
+            }
+        }
+        self.updates_since(before)
+    }
+
     /// Applies a remote operation — bytes produced by [`Document::insert`],
     /// [`Document::delete`], [`Document::format`] or [`Document::unformat`] on
     /// another peer. Idempotent: re-applying the same bytes changes nothing.

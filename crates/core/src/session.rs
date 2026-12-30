@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
-use crdt::Document;
+use crdt::{Attrs, Document};
 use p2pnetwork::{GossipMessage, TopicBus, TopicMessage, VersionVector, WireMessage};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -88,10 +88,69 @@ pub enum AppEvent {
     PeerJoinedOnSession { session_id: SessionId, peer_id: String },
     RemoteChange {
         session_id: SessionId,
+        /// Divergence-free Loro update (authoritative on the wire, task 3 ADR).
         op_bytes: Vec<u8>,
+        /// Local-adapter descriptor that produced the change (JSON), if any.
+        op_json: Option<String>,
+        /// Visible text after the change, for cheap UI re-sync (task 6.2).
+        text: String,
         author: String,
     },
     SessionListChanged { sessions: Vec<SessionId> },
+}
+
+/// A document edit descriptor the frontend adapter emits (task 6.2).
+///
+/// Positions are Unicode scalar indices, matching [`crdt::Document`]. These are
+/// interpreted against the authoritative Rust document (same process), then
+/// re-broadcast as divergence-free Loro bytes to other peers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DocumentOp {
+    Insert { pos: usize, text: String, attrs: std::collections::BTreeMap<String, String> },
+    Delete { pos: usize, len: usize },
+    Format { pos: usize, len: usize, attrs: std::collections::BTreeMap<String, String> },
+    Unformat { pos: usize, len: usize, keys: Vec<String> },
+    /// Full-content replace (used by the adapter when a fine delta is hard).
+    SetText { text: String },
+}
+
+impl Default for DocumentOp {
+    fn default() -> Self {
+        DocumentOp::SetText { text: String::new() }
+    }
+}
+
+impl DocumentOp {
+    /// Human-readable JSON form (sent from the frontend over Tauri invoke).
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
+/// Convert UI string-attrs into CRDT attrs (all values stored as strings; the
+/// frontend adapter sends `"true"`/`"false"` for booleans).
+fn attrs_from_map(map: &std::collections::BTreeMap<String, String>) -> Attrs {
+    let mut attrs = Attrs::new();
+    for (k, v) in map {
+        attrs = attrs.with_str(k, v);
+    }
+    attrs
+}
+
+impl From<String> for DocumentOp {
+    fn from(value: String) -> Self {
+        serde_json::from_str(&value).unwrap_or(DocumentOp::SetText { text: value })
+    }
+}
+
+/// A wrapper so the manager can parse JSON without serde_json in the public
+/// signature (deserialize errors become anyhow below).
+impl TryFrom<&str> for DocumentOp {
+    type Error = anyhow::Error;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Ok(serde_json::from_str(value)?)
+    }
 }
 
 /// Session manager tying CRDT documents to the topic bus.
@@ -280,9 +339,75 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Apply a document edit descriptor (task 6.2 frontend adapter) produced by
+    /// the TipTap adapter, then broadcast the divergence-free Loro update.
+    ///
+    /// The descriptor is interpreted against this node's authoritative document
+    /// (same process) and the resulting Loro bytes are published on the session
+    /// topic so remote peers converge. A [`AppEvent::RemoteChange`] carrying
+    /// both the descriptor JSON (for this node's UI adapter) and the post-edit
+    /// text (`text`) is emitted on the unified bus.
+    pub async fn apply_local_document_op(
+        &self,
+        session_id: &SessionId,
+        op_json: &str,
+    ) -> Result<()> {
+        let (op, doc, topic) = {
+            let op: DocumentOp = op_json
+                .try_into()
+                .map_err(|e| anyhow!("invalid document op descriptor: {e}"))?;
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions
+                .get(session_id)
+                .ok_or_else(|| anyhow!("unknown session {}", session_id))?;
+            (op, s.doc.clone(), s.topic.clone())
+        };
+        let op_seq = self.next_seq()?;
+
+        let op_bytes = match op.clone() {
+            DocumentOp::Insert { pos, text, attrs } => {
+                doc.lock().unwrap().insert(pos, &text, &attrs_from_map(&attrs))?
+            }
+            DocumentOp::Delete { pos, len } => doc.lock().unwrap().delete(pos, len)?,
+            DocumentOp::Format { pos, len, attrs } => {
+                doc.lock().unwrap().format(pos, len, &attrs_from_map(&attrs))?
+            }
+            DocumentOp::Unformat { pos, len, keys } => {
+                let ks: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+                doc.lock().unwrap().unformat(pos, len, &ks)?
+            }
+            DocumentOp::SetText { text } => doc.lock().unwrap().set_text(&text, &Attrs::new())?,
+        };
+
+        self.push_op(session_id, &self.peer_id, op_seq, &op_bytes);
+        let text_after = doc.lock().unwrap().text();
+
+        let wire = WireMessage {
+            session_id: session_id.as_str().to_string(),
+            op_bytes: op_bytes.clone(),
+            author: self.peer_id.clone(),
+            seq: op_seq,
+        };
+        self.publish(&topic, &TopicMessage::Op(wire)).await?;
+
+        self.emit(AppEvent::RemoteChange {
+            session_id: session_id.clone(),
+            op_bytes,
+            op_json: Some(op_json.to_owned()),
+            text: text_after,
+            author: self.peer_id.clone(),
+        });
+        Ok(())
+    }
+
     /// Version vector of a session (task 4.3 handshake).
     pub fn session_version_vector(&self, session_id: &SessionId) -> VersionVector {
         Self::session_version_vector_shared(&self.op_log, session_id)
+    }
+
+    /// Next monotonically increasing local sequence number (task 4.3).
+    fn next_seq(&self) -> Result<u64> {
+        Ok(self.local_seq.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
     fn session_version_vector_shared(
@@ -419,8 +544,10 @@ impl SessionManager {
                         }
                         let _ = events.send(AppEvent::RemoteChange {
                             session_id: session_id.clone(),
-                            op_bytes: wire.op_bytes,
-                            author: wire.author,
+                            op_bytes: wire.op_bytes.clone(),
+                            op_json: None,
+                            text: doc.lock().unwrap().text(),
+                            author: wire.author.clone(),
                         });
                     }
                     TopicMessage::SnapshotRequest {

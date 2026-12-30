@@ -28,12 +28,16 @@ pub fn app_event_to_tauri(ev: &AppEvent) -> Option<(&'static str, serde_json::Va
         AppEvent::RemoteChange {
             session_id,
             op_bytes,
+            op_json,
+            text,
             author,
         } => Some((
             "remote-change",
             json!({
                 "session_id": session_id.as_str(),
                 "op_bytes": op_bytes,
+                "op_json": op_json,
+                "text": text,
                 "author": author,
             }),
         )),
@@ -73,6 +77,8 @@ mod tests {
         let ev = AppEvent::RemoteChange {
             session_id: copeer_core::SessionId::from("abc".to_string()),
             op_bytes: vec![1, 2, 3],
+            op_json: None,
+            text: String::new(),
             author: "peer-x".to_string(),
         };
         let (name, payload) = app_event_to_tauri(&ev).expect("mapped");

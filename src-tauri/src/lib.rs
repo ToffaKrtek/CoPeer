@@ -112,6 +112,47 @@ async fn get_snapshot(
     state.manager.session_snapshot(&id).map_err(|e| e.to_string())
 }
 
+/// Current visible text of a session document (task 6.2 adapter sync).
+#[tauri::command]
+fn get_document_text(session_id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let id = SessionId::from(session_id);
+    Ok(state.manager.session_text(&id).unwrap_or_default())
+}
+
+/// List active sessions with ids/titles (task 4.1 / 6.3 sidebar).
+#[tauri::command]
+fn list_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
+    Ok(state
+        .manager
+        .list()
+        .into_iter()
+        .map(|s| (s.id.as_str().to_string(), s.title))
+        .collect())
+}
+
+/// Apply a frontend document edit descriptor (task 6.2).
+///
+/// `op_json` is a [`cohere_core::DocumentOp`] JSON (`kind`-tagged): insert /
+/// delete / format / unformat / set_text. The descriptor is applied to the
+/// authoritative Rust document and re-broadcast as divergence-free Loro bytes.
+#[tauri::command]
+async fn apply_local_document_op(
+    session_id: String,
+    op_json: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let id = SessionId::from(session_id);
+    state
+        .manager
+        .apply_local_document_op(&id, &op_json)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "apply_local_document_op failed");
+            e.to_string()
+        })?;
+    Ok(())
+}
+
 /// This node's identity and listen addresses, human-readable (task 1.1).
 #[tauri::command]
 fn get_peer_info(state: tauri::State<'_, AppState>) -> String {
@@ -184,7 +225,10 @@ pub fn run() {
             join_session,
             leave_session,
             apply_local_change,
+            apply_local_document_op,
+            list_sessions,
             get_snapshot,
+            get_document_text,
             get_peer_info,
         ])
         .build(tauri::generate_context!())
@@ -192,7 +236,7 @@ pub fn run() {
 
     // Bridge the in-process buses to the UI event loop (5.2, 5.3).
     let handle = app.handle().clone();
-    tokio::spawn(event_bridge(handle, manager, peer));
+    tauri::async_runtime::spawn(event_bridge(handle, manager, peer));
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
