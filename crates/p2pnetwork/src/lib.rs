@@ -1,4 +1,4 @@
-mod bus;
+pub mod bus;
 mod cli;
 mod connect;
 mod peer;
@@ -10,6 +10,7 @@ pub use bus::{
 };
 pub use cli::parse_peer_args;
 pub use connect::{dial_and_track, parse_connect_addr};
+pub use iroh::EndpointId;
 pub use peer::{ALPN, Peer, PeerConfig, PeerEvent};
 pub use secret::{generate_secret_key, load_or_generate_secret_key};
-pub use wire::WireMessage;
+pub use wire::{TopicMessage, VersionVector, WireMessage};

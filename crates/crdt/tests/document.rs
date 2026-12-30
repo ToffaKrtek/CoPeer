@@ -1,0 +1,366 @@
+//! Tests for the CRDT document wrapper (tasks 3.2–3.4).
+//!
+//! Convergence scenarios follow TASKS.md 3.3: after all operations are applied,
+//! every replica must produce identical `export()` bytes.
+
+use crdt::{AttrValue, Attrs, Document, ATTR_BOLD, ATTR_ITALIC, ATTR_LINK};
+use loro::{LoroValue, TextDelta};
+
+const BASE: &str = "Hello world";
+
+/// Build a fresh document with the base text.
+///
+/// Two separate calls produce **independent** histories (different container
+/// ids), so incremental updates cannot be merged across them. Convergence
+/// tests must instead fork replicas from a single shared base snapshot via
+/// [`base_replica`].
+fn base_doc() -> Document {
+    let doc = Document::new();
+    doc.insert(0, BASE, &Attrs::new()).unwrap();
+    doc
+}
+
+/// Persist `base` to a snapshot and re-load it, producing a replica that
+/// shares the exact same container history. Remote operations applied on one
+/// replica are applicable and convergent on the other.
+fn base_replica(base: &Document) -> Document {
+    let snap = base.save().expect("base snapshot");
+    Document::load(&snap).expect("load base replica")
+}
+
+/// Rich-text state as (chunk, attributes) pairs for assertions.
+fn segments(doc: &Document) -> Vec<(String, Vec<(String, AttrValue)>)> {
+    doc.delta()
+        .into_iter()
+        .map(|seg| match seg {
+            TextDelta::Insert {
+                insert,
+                attributes,
+            } => {
+                let attrs = attributes
+                    .map(|map| {
+                        map.into_iter()
+                            .map(|(k, v)| {
+                                let av = match v {
+                                    LoroValue::Bool(b) => AttrValue::Bool(b),
+                                    LoroValue::String(s) => {
+                                        AttrValue::Str(s.as_str().to_owned())
+                                    }
+                                    other => panic!("unexpected attribute value: {other:?}"),
+                                };
+                                (k, av)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (insert, attrs)
+            }
+            other => panic!("unexpected delta segment in current state: {other:?}"),
+        })
+        .collect()
+}
+
+fn attr<'a>(keys_and_values: &'a [(String, AttrValue)], key: &str) -> Option<&'a AttrValue> {
+    keys_and_values
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+// ---------------------------------------------------------------------------
+// Task 3.2 — basic operations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn insert_at_start_and_middle() {
+    let doc = base_doc();
+    assert_eq!(doc.text(), BASE);
+
+    doc.insert(0, ">> ", &Attrs::new()).unwrap();
+    assert_eq!(doc.text(), ">> Hello world");
+
+    // Insert "brave " right before "world" (index 9 in the 14-char string).
+    doc.insert(9, "brave ", &Attrs::new()).unwrap();
+    assert_eq!(doc.text(), ">> Hello brave world");
+    assert_eq!(doc.len(), ">> Hello brave world".chars().count());
+}
+
+#[test]
+fn insert_with_unicode_positions() {
+    let doc = Document::new();
+    doc.insert(0, "Привет", &Attrs::new()).unwrap();
+    // Positions are Unicode scalar indices, not UTF-8 bytes.
+    doc.insert(6, ", мир", &Attrs::new()).unwrap();
+    assert_eq!(doc.text(), "Привет, мир");
+    assert_eq!(doc.len(), 11);
+}
+
+#[test]
+fn delete_range() {
+    let doc = base_doc();
+    doc.delete(0, 6).unwrap(); // "Hello "
+    assert_eq!(doc.text(), "world");
+
+    doc.delete(2, 1).unwrap(); // 'r'
+    assert_eq!(doc.text(), "wold");
+}
+
+#[test]
+fn insert_with_attributes() {
+    let doc = Document::new();
+    doc.insert(0, "bold text", &Attrs::bold()).unwrap();
+    doc.insert(9, " + link", &Attrs::link("https://example.com"))
+        .unwrap();
+
+    let segs = segments(&doc);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].0, "bold text");
+    assert_eq!(attr(&segs[0].1, ATTR_BOLD), Some(&AttrValue::Bool(true)));
+    assert_eq!(segs[1].0, " + link");
+    assert_eq!(
+        attr(&segs[1].1, ATTR_LINK),
+        Some(&AttrValue::Str("https://example.com".to_string()))
+    );
+}
+
+#[test]
+fn format_and_unformat() {
+    let doc = Document::new();
+    doc.insert(0, "HelloWorld", &Attrs::new()).unwrap();
+    doc.format(0, 5, &Attrs::bold()).unwrap(); // "Hello"
+    doc.format(5, 5, &Attrs::italic()).unwrap(); // "World"
+
+    let segs = segments(&doc);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].0, "Hello");
+    assert_eq!(segs[0].1, vec![(ATTR_BOLD.to_string(), AttrValue::Bool(true))]);
+    assert_eq!(segs[1].0, "World");
+    assert_eq!(segs[1].1, vec![(ATTR_ITALIC.to_string(), AttrValue::Bool(true))]);
+
+    // Remove bold from "Hello"; italic on "World" must be untouched.
+    doc.unformat(0, 5, &[ATTR_BOLD]).unwrap();
+    let segs = segments(&doc);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].0, "Hello");
+    assert!(segs[0].1.is_empty());
+    assert_eq!(segs[1].0, "World");
+    assert_eq!(attr(&segs[1].1, ATTR_ITALIC), Some(&AttrValue::Bool(true)));
+}
+
+#[test]
+fn apply_remote_operation() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op = a.insert(5, "!", &Attrs::new()).unwrap();
+    b.apply_remote(&op).unwrap();
+    assert_eq!(b.text(), "Hello! world");
+
+    let op = a.format(0, 5, &Attrs::bold()).unwrap();
+    b.apply_remote(&op).unwrap();
+    let segs = segments(&b);
+    assert_eq!(attr(&segs[0].1, ATTR_BOLD), Some(&AttrValue::Bool(true)));
+}
+
+#[test]
+fn out_of_range_operations_are_errors() {
+    let doc = base_doc();
+    assert!(doc.insert(100, "x", &Attrs::new()).is_err());
+    assert!(doc.delete(0, 100).is_err());
+    assert!(doc.format(0, 100, &Attrs::bold()).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Task 3.3 — convergence and idempotency (>= 5 scenarios)
+// ---------------------------------------------------------------------------
+
+/// Scenario 1: two nodes insert at the same position simultaneously.
+#[test]
+fn concurrent_insert_same_position() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op_a = a.insert(5, " AAA", &Attrs::new()).unwrap();
+    let op_b = b.insert(5, " BBB", &Attrs::new()).unwrap();
+
+    a.apply_remote(&op_b).unwrap();
+    b.apply_remote(&op_a).unwrap();
+
+    assert_eq!(a.export(), b.export(), "exports must match byte-for-byte");
+    assert_eq!(a.text(), b.text());
+}
+
+/// Scenario 2: one node deletes, the other formats the same range.
+#[test]
+fn delete_vs_format_same_range() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op_del = a.delete(0, 5).unwrap(); // delete "Hello"
+    let op_fmt = b.format(0, 5, &Attrs::bold()).unwrap(); // bold "Hello"
+
+    a.apply_remote(&op_fmt).unwrap();
+    b.apply_remote(&op_del).unwrap();
+
+    assert_eq!(a.export(), b.export());
+    assert_eq!(a.text(), " world");
+}
+
+/// Scenario 3: applying the same operation twice changes nothing.
+#[test]
+fn idempotent_apply() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op = a.insert(5, "!", &Attrs::new()).unwrap();
+    b.apply_remote(&op).unwrap();
+    let once = (b.text(), b.export());
+
+    b.apply_remote(&op).unwrap();
+    b.apply_remote(&op).unwrap();
+    assert_eq!((b.text(), b.export()), once);
+    assert_eq!(a.export(), b.export());
+}
+
+/// Scenario 4: three nodes with mixed edits, full-mesh exchange.
+#[test]
+fn three_node_mesh() {
+    let base = base_doc();
+    let nodes = [base_replica(&base), base_replica(&base), base_replica(&base)];
+    let mut outboxes: [Vec<Vec<u8>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+    outboxes[0].push(nodes[0].insert(5, " AAA", &Attrs::new()).unwrap());
+    outboxes[0].push(nodes[0].format(0, 3, &Attrs::bold()).unwrap());
+    outboxes[1].push(nodes[1].delete(0, 5).unwrap());
+    outboxes[1].push(nodes[1].insert(0, "BBB", &Attrs::bold()).unwrap());
+    outboxes[2].push(nodes[2].insert(11, " CCC", &Attrs::italic()).unwrap());
+
+    for i in 0..3 {
+        for j in 0..3 {
+            if i != j {
+                for op in &outboxes[j] {
+                    nodes[i].apply_remote(op).unwrap();
+                }
+            }
+        }
+    }
+
+    assert_eq!(nodes[0].export(), nodes[1].export());
+    assert_eq!(nodes[1].export(), nodes[2].export());
+}
+
+/// Scenario 5: operations applied out of order still converge.
+#[test]
+fn out_of_order_application() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op1 = a.insert(5, " one", &Attrs::new()).unwrap();
+    let op2 = a.insert(9, " two", &Attrs::new()).unwrap(); // anchored inside op1's text
+    let op3 = b.delete(0, 5).unwrap();
+
+    // b receives op2 before its dependency op1.
+    b.apply_remote(&op2).unwrap();
+    b.apply_remote(&op1).unwrap();
+    b.apply_remote(&op3).unwrap();
+    a.apply_remote(&op3).unwrap();
+
+    assert_eq!(a.export(), b.export());
+}
+
+/// Scenario 6: concurrent formatting with different attributes.
+#[test]
+fn concurrent_format_different_attrs() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op_bold = a.format(0, 5, &Attrs::bold()).unwrap();
+    let op_italic = b.format(0, 5, &Attrs::italic()).unwrap();
+
+    a.apply_remote(&op_italic).unwrap();
+    b.apply_remote(&op_bold).unwrap();
+
+    assert_eq!(a.export(), b.export());
+    let segs = segments(&a);
+    assert_eq!(segs[0].0, "Hello");
+    assert_eq!(attr(&segs[0].1, ATTR_BOLD), Some(&AttrValue::Bool(true)));
+    assert_eq!(attr(&segs[0].1, ATTR_ITALIC), Some(&AttrValue::Bool(true)));
+}
+
+/// export() is deterministic: same visible state -> same bytes, and a state
+/// change is always reflected.
+#[test]
+fn export_is_deterministic_and_state_dependent() {
+    let a = base_doc();
+    let b = base_doc();
+    assert_eq!(a.export(), b.export());
+
+    a.format(0, 5, &Attrs::bold()).unwrap();
+    assert_ne!(a.export(), b.export());
+
+    let c = base_doc();
+    c.format(0, 5, &Attrs::bold()).unwrap();
+    assert_eq!(a.export(), c.export());
+}
+
+// ---------------------------------------------------------------------------
+// Task 3.4 — snapshot export/import
+// ---------------------------------------------------------------------------
+
+#[test]
+fn save_load_roundtrip() {
+    let doc = base_doc();
+    doc.format(0, 5, &Attrs::bold()).unwrap();
+    doc.insert(11, "!", &Attrs::new()).unwrap();
+
+    let bytes = doc.save().unwrap();
+    let loaded = Document::load(&bytes).unwrap();
+
+    assert_eq!(loaded.text(), doc.text());
+    assert_eq!(loaded.export(), doc.export());
+
+    // A loaded document can keep working and stays in sync with the original.
+    let other = Document::load(&bytes).unwrap();
+    let op = loaded.insert(12, "?", &Attrs::new()).unwrap();
+    other.apply_remote(&op).unwrap();
+    assert_eq!(loaded.export(), other.export());
+    assert_eq!(loaded.text(), "Hello world!?");
+}
+
+#[test]
+fn snapshot_of_10kb_text_is_below_100kb() {
+    let doc = Document::new();
+    let chunk: String = (0..100)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    let mut pos = 0;
+    for _ in 0..100 {
+        doc.insert(pos, &chunk, &Attrs::new()).unwrap();
+        pos += chunk.len();
+    }
+    assert_eq!(doc.len(), 10_000);
+
+    let snapshot = doc.save().unwrap();
+    assert!(
+        snapshot.len() < 100 * 1024,
+        "snapshot too big: {} bytes",
+        snapshot.len()
+    );
+
+    let loaded = Document::load(&snapshot).unwrap();
+    assert_eq!(loaded.text(), doc.text());
+}
+
+#[test]
+fn load_rejects_corrupted_snapshot() {
+    let doc = base_doc();
+    let bytes = doc.save().unwrap();
+    let truncated = &bytes[..bytes.len() / 2];
+    assert!(Document::load(truncated).is_err());
+}

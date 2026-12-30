@@ -799,6 +799,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "copeer-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crdt",
+ "p2pnetwork",
+ "rand 0.10.5",
+ "serde",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cordyceps"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -902,10 +915,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "automerge",
- "bincode",
  "diamond-types",
  "loro",
- "serde",
 ]
 
 [[package]]
