@@ -1,0 +1,15 @@
+[package]
+name = "crdt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+loro = "1.21.4"
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"
+
+[dev-dependencies]
+# Used only for the CRDT benchmark (task 3.1).
+automerge = "0.6"
+diamond-types = "1.0"
