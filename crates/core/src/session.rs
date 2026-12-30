@@ -6,7 +6,7 @@
 //! synchronises snapshots when a peer joins an existing session (tasks 4.1,
 //! 4.2, 4.3).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::Instant;
 
@@ -84,6 +84,8 @@ struct ActiveSession {
 pub enum AppEvent {
     SessionCreated { session_id: SessionId },
     SessionLeft { session_id: SessionId },
+    /// A remote peer is participating in (has been seen on) this session topic.
+    PeerJoinedOnSession { session_id: SessionId, peer_id: String },
     RemoteChange {
         session_id: SessionId,
         op_bytes: Vec<u8>,
@@ -216,16 +218,16 @@ impl SessionManager {
 
     /// Leave a session: unsubscribe, abort its reader and drop the document.
     pub async fn leave(&self, session_id: &SessionId) -> Result<()> {
-        let reader = {
+        let (topic, reader) = {
             let mut sessions = self.sessions.lock().unwrap();
             match sessions.remove(session_id) {
-                Some(session) => {
-                    let _ = self.bus.unsubscribe(&session.topic).await;
-                    Some(session.reader)
-                }
-                None => None,
+                Some(session) => (Some(session.topic), Some(session.reader)),
+                None => (None, None),
             }
         };
+        if let Some(topic) = topic {
+            let _ = self.bus.unsubscribe(&topic).await;
+        }
         if let Some(reader) = reader {
             reader.abort();
         }
@@ -390,6 +392,7 @@ impl SessionManager {
         let events = self.events.clone();
 
         tokio::spawn(async move {
+            let mut seen_peers: HashSet<String> = HashSet::new();
             loop {
                 let Some(msg) = rx.recv().await else {
                     break;
@@ -405,6 +408,12 @@ impl SessionManager {
                     TopicMessage::Op(wire)
                         if wire.session_id == session_id.as_str() && wire.author != peer_id =>
                     {
+                        if seen_peers.insert(wire.author.clone()) {
+                            let _ = events.send(AppEvent::PeerJoinedOnSession {
+                                session_id: session_id.clone(),
+                                peer_id: wire.author.clone(),
+                            });
+                        }
                         if doc.lock().unwrap().apply_remote(&wire.op_bytes).is_ok() {
                             Self::push_op_shared(&op_log, &session_id, &wire.author, wire.seq, &wire.op_bytes);
                         }
@@ -419,6 +428,12 @@ impl SessionManager {
                         requester,
                         vv: _,
                     } if sid == session_id.as_str() && requester != peer_id => {
+                        if seen_peers.insert(requester.clone()) {
+                            let _ = events.send(AppEvent::PeerJoinedOnSession {
+                                session_id: session_id.clone(),
+                                peer_id: requester.clone(),
+                            });
+                        }
                         // Respond with our snapshot unless the document is empty.
                         let snapshot_opt = {
                             let g = doc.lock().unwrap();

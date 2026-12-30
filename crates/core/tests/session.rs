@@ -162,3 +162,35 @@ async fn version_vector_and_ops_needed_for() -> Result<()> {
     owner.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn session_manager_bus_publish_subscribe() -> Result<()> {
+    use copeer_core::AppEvent;
+
+    let (bus, owner) = bus().await;
+    let a = SessionManager::new(bus, "peer-a");
+    let mut rx = a.subscribe();
+
+    let sid = a.create("bus").await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let (mut got_created, mut got_list_changed) = (false, false);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            ev = rx.recv() => {
+                match ev {
+                    Ok(AppEvent::SessionCreated { session_id }) if session_id == sid => got_created = true,
+                    Ok(AppEvent::SessionListChanged { sessions }) if sessions.contains(&sid) => got_list_changed = true,
+                    Ok(_) => {}
+                    Err(_) => continue, // lagged/dropped — tolerable under test load
+                }
+            }
+        }
+    }
+    assert!(got_created, "SessionCreated event must reach subscribers");
+    assert!(got_list_changed, "SessionListChanged event must reach subscribers");
+
+    owner.abort();
+    Ok(())
+}

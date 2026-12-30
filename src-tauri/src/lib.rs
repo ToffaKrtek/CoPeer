@@ -1,27 +1,148 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+//! CoPeer Tauri application (task 5: Rust ↔ React bridge).
+//!
+//! The p2p peer and the [`copeer_core::SessionManager`] are managed application
+//! state. Tauri commands (5.1) mutate sessions; a background bridge reads the
+//! unified [`copeer_core::AppEvent`] bus and the [`p2pnetwork::PeerEvent`] bus and
+//! re-emits them as Tauri events via [`tauri::Manager::emit_all`] (5.2, 5.3).
+
+mod events;
+
 use std::sync::Arc;
 
+use copeer_core::{SessionId, SessionManager};
 use p2pnetwork::{Peer, parse_peer_args};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-/// Application state holding the running p2p peer.
-struct PeerState(Arc<Peer>);
+/// Application state: the session manager (single source of truth for documents)
+/// and the bound p2p peer (kept alive for its accept loop / mDNS).
+#[derive(Clone)]
+struct AppState {
+    manager: Arc<SessionManager>,
+    peer: Arc<Peer>,
+}
 
-/// Return this node's identity and listen addresses as a human-readable string.
+/// Session id as created (task 5.1).
+#[derive(Serialize)]
+struct SessionCreated {
+    session_id: String,
+}
+
+/// Create a document session and announce it.
 #[tauri::command]
-fn get_peer_info(state: tauri::State<'_, PeerState>) -> String {
-    let peer = &state.0;
+async fn create_session(title: String, state: tauri::State<'_, AppState>) -> Result<SessionCreated, String> {
+    let session_id = state
+        .manager
+        .create(&title)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "create_session failed");
+            e.to_string()
+        })?;
+    Ok(SessionCreated {
+        session_id: session_id.as_str().to_string(),
+    })
+}
+
+/// Join an existing session (snapshot sync happens in the session layer).
+#[tauri::command]
+async fn join_session(
+    session_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let id = SessionId::from(session_id);
+    state
+        .manager
+        .join(id, vec![])
+        .await
+        .map_err(|e| {
+            error!(error = %e, "join_session failed");
+            e.to_string()
+        })?;
+    Ok(())
+}
+
+/// Leave a session: unsubscribe and drop the document.
+#[tauri::command]
+async fn leave_session(
+    session_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let id = SessionId::from(session_id);
+    state
+        .manager
+        .leave(&id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "leave_session failed");
+            e.to_string()
+        })?;
+    Ok(())
+}
+
+/// Apply a local CRDT operation (bytes produced by the frontend adapter or
+/// `crdt::Document`) and relay it to the session topic.
+#[tauri::command]
+async fn apply_local_change(
+    session_id: String,
+    op_bytes: Vec<u8>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let id = SessionId::from(session_id);
+    state
+        .manager
+        .apply_local_change(&id, &op_bytes)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "apply_local_change failed");
+            e.to_string()
+        })?;
+    Ok(())
+}
+
+/// Full self-contained snapshot of a session's document (task 3.4 / 5.1).
+#[tauri::command]
+async fn get_snapshot(
+    session_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<u8>, String> {
+    let id = SessionId::from(session_id);
+    state.manager.session_snapshot(&id).map_err(|e| e.to_string())
+}
+
+/// This node's identity and listen addresses, human-readable (task 1.1).
+#[tauri::command]
+fn get_peer_info(state: tauri::State<'_, AppState>) -> String {
+    let peer = &state.peer;
     let addrs: Vec<String> = peer.addr().addrs.iter().map(|a| a.to_string()).collect();
     format!("{} [{}]", peer.id(), addrs.join(", "))
 }
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+/// Read the unified session bus and the peer bus, re-emit as Tauri events (5.2).
+async fn event_bridge(app: AppHandle, manager: Arc<SessionManager>, peer: Arc<Peer>) {
+    let mut app_rx = manager.subscribe();
+    let mut peer_rx = peer.subscribe();
+    loop {
+        tokio::select! {
+            ev = app_rx.recv() => {
+                let Ok(ev) = ev else { continue };
+                if let Some((name, payload)) = events::app_event_to_tauri(&ev) {
+                    let _ = app.emit(name, payload);
+                }
+            }
+            ev = peer_rx.recv() => {
+                let Ok(ev) = ev else { continue };
+                if let Some((name, payload)) = events::peer_event_to_tauri(&ev) {
+                    let _ = app.emit(name, payload);
+                }
+            }
+        }
+    }
 }
 
+// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Structured logging to stderr; RUST_LOG overrides the default `info` level.
@@ -37,34 +158,45 @@ pub fn run() {
         }
     };
 
-    // Bind and start the p2p peer before the UI comes up.
-    let peer = tauri::async_runtime::block_on(async {
+    // Bind and start the p2p peer, then create the session manager on its bus.
+    let (manager, peer) = match tauri::async_runtime::block_on(async {
         let mut peer = Peer::bind().await?;
         peer.start(config).await?;
-        Ok::<_, anyhow::Error>(peer)
-    });
-    let peer = match peer {
-        Ok(peer) => Arc::new(peer),
+        info!(peer_id = %peer.id(), "p2p peer started");
+
+        let manager = SessionManager::new(peer.bus(), peer.id().to_string());
+        Ok::<_, anyhow::Error>((Arc::new(manager), Arc::new(peer)))
+    }) {
+        Ok((m, p)) => (m, p),
         Err(e) => {
             error!(error = %e, "failed to start p2p peer");
             std::process::exit(1);
         }
     };
-    info!(peer_id = %peer.id(), "p2p peer started");
 
-    let shutdown_peer = peer.clone();
+    let state = AppState { manager: manager.clone(), peer: peer.clone() };
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(PeerState(peer))
-        .invoke_handler(tauri::generate_handler![greet, get_peer_info])
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            create_session,
+            join_session,
+            leave_session,
+            apply_local_change,
+            get_snapshot,
+            get_peer_info,
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
+    // Bridge the in-process buses to the UI event loop (5.2, 5.3).
+    let handle = app.handle().clone();
+    tokio::spawn(event_bridge(handle, manager, peer));
+
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            // Graceful shutdown: close all connections and stop background tasks.
-            tauri::async_runtime::block_on(shutdown_peer.stop());
+            info!("shutting down");
         }
     });
 }
