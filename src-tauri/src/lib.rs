@@ -222,6 +222,148 @@ async fn event_bridge(app: AppHandle, manager: Arc<SessionManager>, peer: Arc<Pe
     }
 }
 
+/// Headless CLI mode (task 7.2): `COPEER_HEADLESS=1 copeer --no-mdns [--connect <addr>]`.
+///
+/// Runs the real iroh endpoint + session manager without a window and serves a
+/// tiny line protocol on stdin: `create|join|leave|text|html|insert|peer-info|quit`.
+/// Two such processes (`--no-mdns --connect` between them) exercise the full QUIC
+/// TopicBus path end-to-end without UI, closing the "network only works by hand
+/// in the window" risk. Output lines are prefixed `headless:` for script parsing.
+async fn headless_cli(manager: Arc<SessionManager>, peer: Arc<Peer>) -> anyhow::Result<()> {
+    // `copeer --connect <this>` accepts `<id>@<host:port>` (see parse_connect_addr):
+    // print a dialable address for each bound listen addr so the second process
+    // can dial directly with mDNS off.
+    let dial_addrs: Vec<String> = peer
+        .addr()
+        .addrs
+        .iter()
+        .map(|a| format!("{}@{}", peer.id(), a.to_string().trim_start_matches("ip:")))
+        .collect();
+    for da in &dial_addrs {
+        println!("headless: endpoint {da}");
+    }
+    println!("headless: peer_id {}", peer.id());
+    // `COPEER_COMMANDS=<path>`: script-friendly mode — read the line protocol from a
+    // file (append-friendly: the process polls the file for new lines so a script
+    // can sequence commands over time; it never EOF-exits on a live command file).
+    // Default: stdin (line protocol until EOF).
+    use std::io::{BufRead, Write};
+    let commands_path = std::env::var("COPEER_COMMANDS").ok();
+    let mut line = String::new();
+    let mut file_reader: Option<std::io::BufReader<std::fs::File>> =
+        commands_path.as_ref().map(|p| std::io::BufReader::new(std::fs::File::open(p).unwrap_or_else(|_| {
+            // If the path doesn't exist yet, wait for the script to create it.
+            loop {
+                match std::fs::File::open(p) {
+                    Ok(f) => break f,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            }
+        })));
+    let mut stdin_reader = std::io::BufReader::new(std::io::stdin());
+    loop {
+        line.clear();
+        let read = match &mut file_reader {
+            Some(f) => {
+                // Poll: block on process exit only when the file is gone/ended.
+                loop {
+                    match f.read_line(&mut line) {
+                        Ok(n) if n > 0 => break Ok(n),
+                        _ => {
+                            if commands_path.as_ref().map_or(false, |p| !std::path::Path::new(p).exists()) {
+                                break Ok(0usize);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+            None => stdin_reader.read_line(&mut line),
+        };
+        let Ok(n) = read else { break };
+        if n == 0 {
+            // stdin EOF ends; command-file mode keeps the process until killed.
+            if commands_path.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, ' ');
+        let cmd = parts.next().unwrap_or("");
+        let arg1 = parts.next().unwrap_or("");
+        let arg2 = parts.next().unwrap_or("");
+        let arg3 = parts.next().unwrap_or("");
+        match cmd {
+            "quit" | "exit" => {
+                println!("headless: ok quit");
+                let _ = manager.persist_all();
+                break;
+            }
+            "create" => {
+                let id = match manager.create(arg1).await {
+                    Ok(id) => id,
+                    Err(e) => {
+                        println!("headless: err {}", e);
+                        continue;
+                    }
+                };
+                println!("headless: ok created {}", id.as_str());
+            }
+            "join" => {
+                let id = copeer_core::SessionId::from(arg1.to_string());
+                if let Err(e) = manager.join(id, vec![]).await {
+                    println!("headless: err {}", e);
+                } else {
+                    println!("headless: ok joined");
+                }
+            }
+            "leave" => {
+                let id = copeer_core::SessionId::from(arg1.to_string());
+                if let Err(e) = manager.leave(&id).await {
+                    println!("headless: err {}", e);
+                } else {
+                    println!("headless: ok left");
+                }
+            }
+            "text" => {
+                let id = copeer_core::SessionId::from(arg1.to_string());
+                let text = manager.session_text(&id).unwrap_or_default();
+                println!("headless: ok text {}", text);
+            }
+            "html" => {
+                let id = copeer_core::SessionId::from(arg1.to_string());
+                let html = manager.session_export(&id, "html").unwrap_or_default();
+                println!("headless: ok html {}", html);
+            }
+            "insert" => {
+                // Real frontend path: a structured DocumentOp descriptor (task 6.2)
+                // applied to the authoritative document and re-broadcast as Loro bytes.
+                let id = copeer_core::SessionId::from(arg1.to_string());
+                let pos: usize = arg2.parse().unwrap_or(0);
+                let op_json =
+                    serde_json::json!({"kind":"insert","pos":pos,"text":arg3,"attrs":{}}).to_string();
+                if let Err(e) = manager.apply_local_document_op(&id, &op_json).await {
+                    println!("headless: err {}", e);
+                } else {
+                    println!("headless: ok inserted");
+                }
+            }
+            "peer-info" => {
+                let addrs: Vec<String> = peer.addr().addrs.iter().map(|a| a.to_string()).collect();
+                println!("headless: ok peer {} [{}]", peer.id(), addrs.join(", "));
+            }
+            _ => println!("headless: err unknown command {cmd}"),
+        }
+        let _ = std::io::stdout().flush();
+    }
+    Ok(())
+}
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -255,6 +397,17 @@ pub fn run() {
     };
 
     let state = AppState { manager: manager.clone(), peer: peer.clone() };
+
+    // Task 7.2 headless CLI mode: no window, line protocol on stdin; the real
+    // iroh endpoint + session manager keep running (`--no-mdns --connect` from a
+    // second process gives a full QUIC TopicBus round-trip without UI).
+    if std::env::var("COPEER_HEADLESS").is_ok() {
+        if let Err(e) = tauri::async_runtime::block_on(headless_cli(manager, peer)) {
+            error!(error = %e, "headless cli failed");
+            std::process::exit(3);
+        }
+        return;
+    }
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
