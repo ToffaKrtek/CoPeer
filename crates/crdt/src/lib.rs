@@ -12,7 +12,7 @@
 //! All positions are Unicode scalar indices.
 
 use anyhow::{Result, anyhow};
-use loro::{ExportMode, LoroDoc, LoroText, LoroValue, TextDelta, VersionVector};
+use loro::{ExpandType, ExportMode, LoroDoc, LoroText, LoroValue, StyleConfig, StyleConfigMap, TextDelta, VersionVector};
 use std::collections::BTreeMap;
 
 /// Root container name holding the document text.
@@ -24,6 +24,37 @@ pub const ATTR_BOLD: &str = "bold";
 pub const ATTR_ITALIC: &str = "italic";
 /// Attribute key for a hyperlink; the value is the URL.
 pub const ATTR_LINK: &str = "link";
+/// Attribute key for underlined text.
+pub const ATTR_UNDERLINE: &str = "underline";
+/// Attribute key for strikethrough text.
+pub const ATTR_STRIKE: &str = "strike";
+/// Attribute key for inline code text.
+pub const ATTR_CODE: &str = "code";
+/// Attribute key for a heading; the value is the level as a string (e.g. `"2"`).
+///
+/// Headings are stored as a text attribute rather than a document node: the
+/// CRDT document is a single rich-text stream, so block structure is carried
+/// alongside the marks (task 2.3).
+pub const ATTR_HEADING: &str = "heading";
+
+/// Mark keys Loro does not know about out of the box.
+///
+/// Loro ships rich-text defaults for bold/italic/underline/link/highlight/
+/// comment/code only; any other key must be declared before it can be used as
+/// a mark.
+const EXTRA_STYLE_KEYS: [&str; 2] = [ATTR_STRIKE, ATTR_HEADING];
+
+/// Declare every mark key this document uses on `doc`.
+///
+/// `config_text_style` replaces the whole map, so the built-in rich-text
+/// defaults are the starting point and the extra keys are added on top.
+fn configure_text_styles(doc: &LoroDoc) {
+    let mut styles = StyleConfigMap::default_rich_text_config();
+    for key in EXTRA_STYLE_KEYS {
+        styles.insert(key.into(), StyleConfig { expand: ExpandType::After });
+    }
+    doc.config_text_style(styles);
+}
 
 /// Value of a text attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +109,26 @@ impl Attrs {
         Self::new().with_str(ATTR_LINK, url)
     }
 
+    /// Underlined text.
+    pub fn underline() -> Self {
+        Self::new().with_bool(ATTR_UNDERLINE, true)
+    }
+
+    /// Strikethrough text.
+    pub fn strike() -> Self {
+        Self::new().with_bool(ATTR_STRIKE, true)
+    }
+
+    /// Inline code text.
+    pub fn code() -> Self {
+        Self::new().with_bool(ATTR_CODE, true)
+    }
+
+    /// Heading with the given level (1..=3 by convention).
+    pub fn heading(level: &str) -> Self {
+        Self::new().with_str(ATTR_HEADING, level)
+    }
+
     /// Sets a boolean attribute (e.g. `bold`).
     pub fn with_bool(mut self, key: &str, value: bool) -> Self {
         self.0.insert(key.to_owned(), AttrValue::Bool(value));
@@ -121,6 +172,7 @@ impl Document {
     /// Creates a new empty document with a unique peer id.
     pub fn new() -> Self {
         let inner = LoroDoc::new();
+        configure_text_styles(&inner);
         let text = inner.get_text(TEXT_CONTAINER);
         Self { inner, text }
     }
@@ -244,6 +296,7 @@ impl Document {
     /// Restores a document from bytes produced by [`Document::save`].
     pub fn load(bytes: &[u8]) -> Result<Self> {
         let inner = LoroDoc::new();
+        configure_text_styles(&inner);
         inner
             .import(bytes)
             .map_err(|e| anyhow!("load snapshot: {e}"))?;
@@ -271,9 +324,9 @@ impl Document {
             };
             out.extend_from_slice(&(insert.len() as u32).to_le_bytes());
             out.extend_from_slice(insert.as_bytes());
-            let attrs: BTreeMap<&String, &LoroValue> = attributes
+            let attrs: BTreeMap<&str, &LoroValue> = attributes
                 .as_ref()
-                .map(|map| map.iter().collect())
+                .map(|map| map.iter().map(|(k, v)| (k.as_str(), v)).collect())
                 .unwrap_or_default();
             out.extend_from_slice(&(attrs.len() as u16).to_le_bytes());
             for (key, value) in attrs {
@@ -302,6 +355,79 @@ impl Document {
         out
     }
 
+    /// Plain-text export for the user (task 3.1): the visible characters
+    /// without any markup. Identical to [`Document::text`], kept as a separate
+    /// name because the two have different audiences.
+    pub fn export_text(&self) -> String {
+        self.text.to_string()
+    }
+
+    /// HTML export of the current visible state (task 3.1).
+    ///
+    /// Marks become inline tags (`<strong>`, `<em>`, `<u>`, `<s>`, `<code>`,
+    /// `<a href>`); the `heading` attribute becomes a block-level `<h1>`..`<h3>`
+    /// and everything else a `<p>`. Consecutive segments sharing a heading level
+    /// are merged into one block. Text is escaped, so the result is safe to
+    /// embed in a document.
+    pub fn export_html(&self) -> String {
+        // (heading level, inner HTML) per block, in document order.
+        let mut blocks: Vec<(Option<String>, String)> = Vec::new();
+
+        for segment in &self.text.to_delta() {
+            let TextDelta::Insert { insert, attributes } = segment else {
+                continue;
+            };
+            let attrs: BTreeMap<&str, &LoroValue> = attributes
+                .as_ref()
+                .map(|map| map.iter().map(|(k, v)| (k.as_str(), v)).collect())
+                .unwrap_or_default();
+
+            let level = match attrs.get(ATTR_HEADING) {
+                Some(LoroValue::String(s)) => Some(s.as_str().to_owned()),
+                _ => None,
+            };
+
+            let mut html = escape_html(insert);
+            if let Some(LoroValue::String(url)) = attrs.get(ATTR_LINK) {
+                html = format!(
+                    "<a href=\"{}\">{html}</a>",
+                    escape_html(url.as_str())
+                );
+            }
+            for (key, open, close) in [
+                (ATTR_CODE, "<code>", "</code>"),
+                (ATTR_BOLD, "<strong>", "</strong>"),
+                (ATTR_ITALIC, "<em>", "</em>"),
+                (ATTR_UNDERLINE, "<u>", "</u>"),
+                (ATTR_STRIKE, "<s>", "</s>"),
+            ] {
+                if is_marked(attrs.get(key).copied()) {
+                    html = format!("{open}{html}{close}");
+                }
+            }
+
+            let continues_block = blocks.last().is_some_and(|(current, _)| *current == level);
+            if continues_block {
+                blocks
+                    .last_mut()
+                    .expect("block checked above")
+                    .1
+                    .push_str(&html);
+            } else {
+                blocks.push((level, html));
+            }
+        }
+
+        let mut out = String::new();
+        for (level, inner) in &blocks {
+            match level.as_deref().and_then(heading_level) {
+                Some(level) => out.push_str(&format!("<h{level}>{inner}</h{level}>")),
+                None => out.push_str(&format!("<p>{inner}</p>")),
+            }
+        }
+        out
+    }
+
     /// Applies `attrs` to `[start, end)` as Loro marks.
     fn mark_range(&self, start: usize, end: usize, attrs: &Attrs) -> Result<()> {
         for (key, value) in attrs.iter() {
@@ -322,4 +448,38 @@ impl Document {
             .export(ExportMode::updates(&before))
             .map_err(|e| anyhow!("export updates: {e}"))
     }
+}
+
+/// Whether a mark attribute counts as "on".
+///
+/// Local calls store booleans; the frontend adapter ships string values
+/// (`"true"`), so both forms are accepted.
+fn is_marked(value: Option<&LoroValue>) -> bool {
+    match value {
+        Some(LoroValue::Bool(b)) => *b,
+        Some(LoroValue::String(s)) => s.as_str() == "true",
+        _ => false,
+    }
+}
+
+/// Parse a heading attribute value into a level, rejecting anything that is
+/// not a plain 1..=6 (the value ends up inside a tag name).
+fn heading_level(value: &str) -> Option<usize> {
+    value.parse::<usize>().ok().filter(|n| (1..=6).contains(n))
+}
+
+/// Escape the HTML-significant characters; newlines become `<br>`.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("<br>"),
+            other => out.push(other),
+        }
+    }
+    out
 }

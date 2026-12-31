@@ -1,7 +1,7 @@
 //! App shell (task 6): sidebar with session controls + peer list, main TipTap
 //! editor. Bridges Tauri commands/events from task 5 to the editor adapter.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -24,7 +24,11 @@ export default function App() {
   const [titleInput, setTitleInput] = useState("");
   const [peerId, setPeerId] = useState("");
   const [onlinePeers, setOnlinePeers] = useState<Map<string, boolean>>(new Map());
-  const [remoteText, setRemoteText] = useState<string | null>(null);
+  const [remoteOp, setRemoteOp] = useState<{ session_id: string; op_json: string | null; text: string; author: string } | null>(null);
+  // Structured ops this node authored and shipped: their echo on the bus must
+  // NOT be re-applied to the editor (the edit is already visible). Matched by
+  // the exact `op_json` string Rust forwards verbatim; author check is a backup.
+  const pendingEchoes = useRef<Set<string>>(new Set());
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -68,10 +72,28 @@ export default function App() {
     }
   }, [sessionId]);
 
-  const shipOp = useCallback((opJson: string) => {
-    if (!sessionId) return;
-    void invoke("apply_local_document_op", { sessionId, opJson });
-  }, [sessionId]);
+  const deleteSession = useCallback(
+    async (id: string) => {
+      if (!window.confirm(`Delete session ${id} and its saved document?`)) return;
+      try {
+        await invoke("delete_session", { sessionId: id });
+        if (sessionId === id) setSessionId(null);
+      } catch (e) {
+        console.error("delete_session", e);
+      }
+      void refreshSessions();
+    },
+    [sessionId, refreshSessions],
+  );
+
+  const shipOp = useCallback(
+    (opJson: string) => {
+      if (!sessionId) return;
+      pendingEchoes.current.add(opJson);
+      void invoke("apply_local_document_op", { sessionId, opJson });
+    },
+    [sessionId],
+  );
 
   // Boot: greet peer id + subscribe events.
   useEffect(() => {
@@ -95,9 +117,21 @@ export default function App() {
     void (async () => {
       unsubs.push(
         await listen("session-list-changed", () => void refreshSessions()),
-        await listen<{ session_id: string; text: string; author: string }>("remote-change", (ev) => {
-          const text: string | undefined = (ev.payload as { text?: string }).text;
-          if (text !== undefined) setRemoteText(text);
+        await listen<{ session_id: string; op_json?: string | null; text?: string; author?: string }>("remote-change", (ev) => {
+          const payload = ev.payload as { session_id?: string; op_json?: string | null; text?: string; author?: string };
+          if (payload.session_id !== sessionId) return; // not the active session
+          const opJson = payload.op_json ?? null;
+          if (opJson !== null && pendingEchoes.current.has(opJson)) {
+            pendingEchoes.current.delete(opJson);
+            return; // this node authored it — already visible in the editor
+          }
+          if (payload.author && payload.author === peerId) return; // local echo backup
+          setRemoteOp({
+            session_id: payload.session_id ?? sessionId ?? "",
+            op_json: opJson,
+            text: payload.text ?? "",
+            author: payload.author ?? "",
+          });
         }),
         await listen<{ session_id: string; peer_id: string }>("peer-joined", (ev) => {
           setOnlinePeers((prev) => new Map(prev).set(ev.payload.peer_id, true));
@@ -115,6 +149,8 @@ export default function App() {
       for (const u of unsubs) u();
     };
   }, [refreshSessions]);
+
+  const activeTitle = sessions.find((s) => s.sessionId === sessionId)?.title;
 
   return (
     <main className="app-shell">
@@ -155,6 +191,14 @@ export default function App() {
                     Leave
                   </button>
                 ) : null}
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() => deleteSession(s.sessionId)}
+                  title="Delete session and its saved document"
+                >
+                  Delete
+                </button>
               </li>
             ))}
           </ul>
@@ -175,7 +219,19 @@ export default function App() {
         </section>
       </aside>
 
-      <section className="editor-pane">{sessionId ? <TipTapEditor sessionId={sessionId} remoteText={remoteText} onOp={shipOp} /> : <p className="empty">Create or join a session to start editing.</p>}</section>
+      <section className="editor-pane">
+        {sessionId ? (
+          <>
+            <header className="editor-header">
+              <h3 className="editor-title">{activeTitle || sessionId}</h3>
+              <span className="editor-subtitle mono">{sessionId}</span>
+            </header>
+            <TipTapEditor sessionId={sessionId} remoteOp={remoteOp} onOp={shipOp} />
+          </>
+        ) : (
+          <p className="empty">Create or join a session to start editing.</p>
+        )}
+      </section>
     </main>
   );
 }

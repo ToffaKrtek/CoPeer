@@ -3,7 +3,10 @@
 //! Convergence scenarios follow TASKS.md 3.3: after all operations are applied,
 //! every replica must produce identical `export()` bytes.
 
-use crdt::{AttrValue, Attrs, Document, ATTR_BOLD, ATTR_ITALIC, ATTR_LINK};
+use crdt::{
+    AttrValue, Attrs, Document, ATTR_BOLD, ATTR_CODE, ATTR_HEADING, ATTR_ITALIC, ATTR_LINK,
+    ATTR_STRIKE, ATTR_UNDERLINE,
+};
 use loro::{LoroValue, TextDelta};
 
 const BASE: &str = "Hello world";
@@ -293,6 +296,105 @@ fn concurrent_format_different_attrs() {
     assert_eq!(attr(&segs[0].1, ATTR_ITALIC), Some(&AttrValue::Bool(true)));
 }
 
+/// Task 2.3: the full mark set the toolbar can produce (bold, italic,
+/// underline, strike, code, link, heading level) converges across replicas
+/// forked from a shared base.
+#[test]
+fn all_marks_converge() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let marks = Attrs::new()
+        .with_bool(ATTR_BOLD, true)
+        .with_bool(ATTR_ITALIC, true)
+        .with_bool(ATTR_UNDERLINE, true)
+        .with_bool(ATTR_STRIKE, true)
+        .with_bool(ATTR_CODE, true)
+        .with_str(ATTR_LINK, "https://example.com")
+        .with_str(ATTR_HEADING, "2");
+
+    let op = a.format(0, 5, &marks).unwrap();
+    b.apply_remote(&op).unwrap();
+
+    assert_eq!(a.export(), b.export(), "exports must match byte-for-byte");
+
+    let segs = segments(&a);
+    assert_eq!(segs[0].0, "Hello");
+    for key in [
+        ATTR_BOLD,
+        ATTR_ITALIC,
+        ATTR_UNDERLINE,
+        ATTR_STRIKE,
+        ATTR_CODE,
+    ] {
+        assert_eq!(
+            attr(&segs[0].1, key),
+            Some(&AttrValue::Bool(true)),
+            "missing mark {key}"
+        );
+    }
+    assert_eq!(
+        attr(&segs[0].1, ATTR_LINK),
+        Some(&AttrValue::Str("https://example.com".to_string()))
+    );
+    assert_eq!(
+        attr(&segs[0].1, ATTR_HEADING),
+        Some(&AttrValue::Str("2".to_string()))
+    );
+}
+
+/// Task 2.3: unformat removes a single mark key and leaves the others intact,
+/// and the result converges.
+#[test]
+fn unformat_single_mark_converges() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op = a
+        .format(
+            0,
+            5,
+            &Attrs::new()
+                .with_bool(ATTR_BOLD, true)
+                .with_bool(ATTR_UNDERLINE, true),
+        )
+        .unwrap();
+    b.apply_remote(&op).unwrap();
+
+    let op = a.unformat(0, 5, &[ATTR_UNDERLINE]).unwrap();
+    b.apply_remote(&op).unwrap();
+
+    assert_eq!(a.export(), b.export());
+    let segs = segments(&a);
+    assert_eq!(attr(&segs[0].1, ATTR_BOLD), Some(&AttrValue::Bool(true)));
+    assert_eq!(attr(&segs[0].1, ATTR_UNDERLINE), None);
+}
+
+/// Task 2.3: marks applied through `insert` (the path the frontend uses for
+/// typed text) survive replication too.
+#[test]
+fn inserted_marks_converge() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let op = a
+        .insert(11, " new", &Attrs::new().with_bool(ATTR_STRIKE, true))
+        .unwrap();
+    b.apply_remote(&op).unwrap();
+
+    assert_eq!(a.export(), b.export());
+    assert_eq!(a.text(), "Hello world new");
+    let segs = segments(&a);
+    assert_eq!(segs[1].0, " new");
+    assert_eq!(
+        attr(&segs[1].1, ATTR_STRIKE),
+        Some(&AttrValue::Bool(true))
+    );
+}
+
 /// export() is deterministic: same visible state -> same bytes, and a state
 /// change is always reflected.
 #[test]
@@ -357,10 +459,90 @@ fn snapshot_of_10kb_text_is_below_100kb() {
     assert_eq!(loaded.text(), doc.text());
 }
 
+/// Task 2.4: a snapshot carries marks and the heading level, so a reloaded
+/// document has identical text and formatting.
+#[test]
+fn save_load_preserves_marks_and_heading() {
+    let doc = Document::new();
+    doc.insert(0, "Title", &Attrs::heading("2")).unwrap();
+    doc.insert(5, " body", &Attrs::new()).unwrap();
+    doc.format(
+        5,
+        5,
+        &Attrs::new()
+            .with_bool(ATTR_BOLD, true)
+            .with_str(ATTR_LINK, "https://example.com"),
+    )
+    .unwrap();
+
+    let bytes = doc.save().unwrap();
+    let loaded = Document::load(&bytes).unwrap();
+
+    assert_eq!(loaded.text(), doc.text());
+    assert_eq!(loaded.export(), doc.export());
+
+    let segs = segments(&loaded);
+    assert_eq!(segs[0].0, "Title");
+    assert_eq!(
+        attr(&segs[0].1, ATTR_HEADING),
+        Some(&AttrValue::Str("2".to_string()))
+    );
+    assert_eq!(segs[1].0, " body");
+    assert_eq!(
+        attr(&segs[1].1, ATTR_BOLD),
+        Some(&AttrValue::Bool(true))
+    );
+    assert_eq!(
+        attr(&segs[1].1, ATTR_LINK),
+        Some(&AttrValue::Str("https://example.com".to_string()))
+    );
+
+    // The reloaded document keeps working and stays convergent with the source.
+    let op = loaded.insert(10, "!", &Attrs::new()).unwrap();
+    doc.apply_remote(&op).unwrap();
+    assert_eq!(loaded.export(), doc.export());
+    assert_eq!(loaded.text(), "Title body!");
+}
+
 #[test]
 fn load_rejects_corrupted_snapshot() {
     let doc = base_doc();
     let bytes = doc.save().unwrap();
     let truncated = &bytes[..bytes.len() / 2];
     assert!(Document::load(truncated).is_err());
+}
+
+/// Task 3.1: HTML export wraps marks and heading blocks in tags; plain export
+/// is tag-free.
+#[test]
+fn export_html_wraps_marks_and_heading_export_text_is_plain() {
+    let doc = Document::new();
+    let text = "Привет мир https://example.com";
+    doc.insert(0, text, &Attrs::new()).unwrap();
+
+    // Heading level 2 over the whole document (mark, not a node — task 2.3).
+    doc.format(0, text.chars().count(), &Attrs::heading("2")).unwrap();
+    // Bold over "мир".
+    let hello_space = "Привет ".chars().count();
+    let world_len = "мир".chars().count();
+    doc.format(hello_space, world_len, &Attrs::bold()).unwrap();
+    // Link over the URL.
+    let url_start = "Привет мир ".chars().count();
+    let url_len = "https://example.com".chars().count();
+    doc.format(url_start, url_len, &Attrs::link("https://example.com")).unwrap();
+
+    let html = doc.export_html();
+    assert!(html.contains("<h2>"), "html missing <h2>: {html}");
+    assert!(html.contains("</h2>"), "html missing </h2>: {html}");
+    assert!(html.contains("<strong>"), "html missing <strong>: {html}");
+    assert!(html.contains("</strong>"), "html missing </strong>: {html}");
+    assert!(
+        html.contains(r#"<a href="https://example.com">"#),
+        "html missing link: {html}"
+    );
+    assert!(!html.contains("<p>"), "heading-only doc must not emit <p>: {html}");
+
+    let plain = doc.export_text();
+    assert_eq!(plain, text);
+    assert!(!plain.contains('<') && !plain.contains('>'));
 }

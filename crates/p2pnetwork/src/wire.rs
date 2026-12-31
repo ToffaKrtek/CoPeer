@@ -19,6 +19,11 @@ pub struct WireMessage {
     pub author: String,
     /// Порядковый номер операции автора.
     pub seq: u64,
+    /// Структурный дескриптор правки (`DocumentOp` JSON) для дельта-применения
+    /// на UI-адаптере удалённого узла (задача 1). `None` для сырых байтовых
+    /// путей (catch-up) и старых пиров — тогда фронтенд использует
+    /// full-text fallback по `text`.
+    pub op_json: Option<String>,
 }
 
 impl WireMessage {
@@ -112,6 +117,7 @@ mod tests {
             op_bytes: vec![1, 2, 3, 4],
             author: "deadbeef".to_string(),
             seq: 42,
+            op_json: None,
         };
         let bytes = msg.to_bytes().unwrap();
         let decoded = WireMessage::from_bytes(&bytes).unwrap();

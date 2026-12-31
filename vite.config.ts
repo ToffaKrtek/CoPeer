@@ -29,4 +29,9 @@ export default defineConfig(() => ({
       ignored: ["**/src-tauri/**"],
     },
   },
+  // 6.3: the editor bundle is a single chunk (~560 kB); keep the warning quiet
+  // until the heavy @tiptap/* imports are code-split (a later chunking pass).
+  build: {
+    chunkSizeWarningLimit: 1024,
+  },
 }));

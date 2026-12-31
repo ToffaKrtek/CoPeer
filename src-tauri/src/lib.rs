@@ -12,7 +12,7 @@ use std::sync::Arc;
 use copeer_core::{SessionId, SessionManager};
 use p2pnetwork::{Peer, parse_peer_args};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -119,15 +119,54 @@ fn get_document_text(session_id: String, state: tauri::State<'_, AppState>) -> R
     Ok(state.manager.session_text(&id).unwrap_or_default())
 }
 
-/// List active sessions with ids/titles (task 4.1 / 6.3 sidebar).
+/// User-facing document export (task 3.2): `"html"` rich markup or plain text.
+#[tauri::command]
+fn export_document(
+    session_id: String,
+    format: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let id = SessionId::from(session_id);
+    state
+        .manager
+        .session_export(&id, &format)
+        .map_err(|e| e.to_string())
+}
+
+/// Write `content` to `path` on the local disk (task 3.2 save step).
+#[tauri::command]
+fn save_file(path: String, content: String) -> Result<(), String> {
+    std::fs::write(&path, content).map_err(|e| e.to_string())
+}
+
+/// Persisted sessions (task 4.2): active sessions overlaid on the metadata
+/// records from `sessions.json` — sidebar titles before a session is joined.
 #[tauri::command]
 fn list_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
-    Ok(state
-        .manager
-        .list()
+    use std::collections::BTreeMap;
+
+    let mut entries: BTreeMap<String, String> = copeer_core::persistence::load_metas()
         .into_iter()
-        .map(|s| (s.id.as_str().to_string(), s.title))
-        .collect())
+        .map(|meta| (meta.id, meta.title))
+        .collect();
+    for info in state.manager.list() {
+        entries.insert(info.id.as_str().to_string(), info.title);
+    }
+    Ok(entries.into_iter().collect())
+}
+
+/// Delete a session permanently: leave, drop the snapshot file and the
+/// metadata record (task 4.2).
+#[tauri::command]
+async fn delete_session(
+    session_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let id = SessionId::from(session_id);
+    let _ = state.manager.leave(&id).await.map_err(|e| e.to_string());
+    let _ = copeer_core::persistence::delete_snapshot(id.as_str());
+    let _ = copeer_core::persistence::remove_meta(id.as_str());
+    Ok(())
 }
 
 /// Apply a frontend document edit descriptor (task 6.2).
@@ -218,6 +257,7 @@ pub fn run() {
     let state = AppState { manager: manager.clone(), peer: peer.clone() };
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
@@ -229,6 +269,9 @@ pub fn run() {
             list_sessions,
             get_snapshot,
             get_document_text,
+            export_document,
+            save_file,
+            delete_session,
             get_peer_info,
         ])
         .build(tauri::generate_context!())
@@ -238,9 +281,12 @@ pub fn run() {
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(event_bridge(handle, manager, peer));
 
-    app.run(move |_app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(move |app_handle, event| match event {
+        tauri::RunEvent::Exit => {
+            // Forced snapshot of every active session on clean shutdown (task 4.1).
+            let _ = app_handle.state::<AppState>().manager.persist_all();
             info!("shutting down");
         }
+        _ => {}
     });
 }

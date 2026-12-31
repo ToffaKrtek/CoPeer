@@ -177,6 +177,7 @@ async fn test_wire_message_over_topic() -> Result<()> {
         op_bytes: vec![1, 2, 3],
         author: a.id().to_string(),
         seq: 1,
+        op_json: None,
     };
     a.bus()
         .publish("doc/session-1", &wire.to_bytes()?)

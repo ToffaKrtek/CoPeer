@@ -8,9 +8,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use anyhow::{Result, anyhow};
+use crate::persistence;
 use crdt::{Attrs, Document};
 use p2pnetwork::{GossipMessage, TopicBus, TopicMessage, VersionVector, WireMessage};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -20,6 +22,11 @@ use tracing::{debug, info, warn};
 /// Time a joining peer waits for a `SnapshotResponse` before starting from an
 /// empty document (task 4.2).
 const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Debounce window after the last local edit before an autosave flushes the
+/// snapshot to disk (task 4.1). Only one flush happens per idle window: once
+/// flushed, the task waits for the next edit before re-arming the timer.
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 
 /// Identifier of a document session (hex-encoded random 128-bit value).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -77,6 +84,10 @@ struct ActiveSession {
     doc: Arc<Mutex<Document>>,
     topic: String,
     reader: JoinHandle<()>,
+    /// Fires on every local edit; its drop signals the autosave task to exit.
+    debounce_tx: watch::Sender<Instant>,
+    /// Flushes the session snapshot ~1 s after the last local edit (task 4.1).
+    autosave: JoinHandle<()>,
 }
 
 /// Events emitted by the session layer (task 5.3: unified in-process bus).
@@ -202,14 +213,41 @@ impl SessionManager {
         s.doc.lock().unwrap().save()
     }
 
+    /// User-facing export of a session's document (task 3.1/3.2).
+    ///
+    /// `format` selects `"html"` (rich markup) or anything else (plain text).
+    pub fn session_export(&self, session_id: &SessionId, format: &str) -> Result<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("unknown session {}", session_id))?;
+        let doc = s.doc.lock().unwrap();
+        Ok(match format {
+            "html" => doc.export_html(),
+            _ => doc.export_text(),
+        })
+    }
+
+    /// Deterministic `export()` fingerprint of a session's document (task 7.1
+    /// convergence checks: identical visible text + marks ⇒ identical bytes).
+    pub fn session_document_export(&self, session_id: &SessionId) -> Option<Vec<u8>> {
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(session_id)?;
+        Some(s.doc.lock().unwrap().export())
+    }
+
     /// Create a new session with a fresh empty document, subscribed to
     /// `doc/<session_id>`.
     pub async fn create(&self, title: &str) -> Result<SessionId> {
         let session_id = SessionId::new();
         let topic = session_id.topic();
-        let doc = Arc::new(Mutex::new(Document::new()));
+        // If a snapshot survived from a previous run, fork from it instead of
+        // an empty document (task 4.3). Disk base is "ours", so container ids
+        // match the persisted lineage (the shared-base pitfall, task 2 note).
+        let doc = Arc::new(Mutex::new(Self::load_doc_from_disk_or_empty(&session_id)));
         let rx = self.bus.subscribe(&topic).await?;
 
+        let (debounce_tx, autosave) = Self::spawn_autosave(session_id.clone(), doc.clone());
         let reader = self.spawn_reader(session_id.clone(), topic.clone(), doc.clone(), rx, None);
 
         {
@@ -222,9 +260,13 @@ impl SessionManager {
                     doc,
                     topic,
                     reader,
+                    debounce_tx,
+                    autosave,
                 },
             );
         }
+        // Metadata record for the sidebar before the first autosave (task 4.2).
+        let _ = persistence::upsert_meta(&session_id.0, title);
         info!(session_id = %session_id, title = title, "session created");
         self.emit_session_created(&session_id);
         Ok(session_id)
@@ -236,9 +278,13 @@ impl SessionManager {
     /// empty document if nobody replies within [`SNAPSHOT_WAIT`] (task 4.2).
     /// `_bootstrap_peers` are dialled at the peer layer (task 1.2/mDNS); the
     /// session layer only requests the snapshot over the topic.
+    ///
+    /// A persisted snapshot for this session id is loaded first (task 4.3);
+    /// the network snapshot sync then merges any fresher peer state on top of
+    /// the disk base (idempotent Loro import, no duplicate text).
     pub async fn join(&self, session_id: SessionId, _bootstrap_peers: Vec<String>) -> Result<()> {
         let topic = session_id.topic();
-        let doc = Arc::new(Mutex::new(Document::new()));
+        let doc = Arc::new(Mutex::new(Self::load_doc_from_disk_or_empty(&session_id)));
         let rx = self.bus.subscribe(&topic).await?;
 
         self.publish(
@@ -253,42 +299,59 @@ impl SessionManager {
 
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
         let reader = self.spawn_reader(session_id.clone(), topic.clone(), doc.clone(), rx, Some(ready_tx));
+        let (debounce_tx, autosave) = Self::spawn_autosave(session_id.clone(), doc.clone());
 
+        let title = persistence::load_metas()
+            .into_iter()
+            .find(|meta| meta.id == session_id.as_str())
+            .map(|meta| meta.title)
+            .unwrap_or_default();
         {
             let mut sessions = self.sessions.lock().unwrap();
             sessions.insert(
                 session_id.clone(),
                 ActiveSession {
-                    title: String::new(),
+                    title,
                     created_at: Instant::now(),
                     doc,
                     topic,
                     reader,
+                    debounce_tx,
+                    autosave,
                 },
             );
         }
+        let _ = persistence::upsert_meta(&session_id.0, "");
 
         // Wait for a snapshot from a peer that has the document; fall back to
-        // an empty document on timeout (task 4.2 criterion).
+        // the disk base (or an empty document) on timeout (task 4.2 criterion).
         let _ = tokio::time::timeout(SNAPSHOT_WAIT, ready_rx).await;
         info!(session_id = %session_id, "joined session");
         Ok(())
     }
 
-    /// Leave a session: unsubscribe, abort its reader and drop the document.
+    /// Leave a session: flush a forced snapshot, unsubscribe, abort tasks.
     pub async fn leave(&self, session_id: &SessionId) -> Result<()> {
-        let (topic, reader) = {
+        let (topic, reader, doc, autosave) = {
             let mut sessions = self.sessions.lock().unwrap();
             match sessions.remove(session_id) {
-                Some(session) => (Some(session.topic), Some(session.reader)),
-                None => (None, None),
+                Some(session) => (Some(session.topic), Some(session.reader), Some(session.doc), Some(session.autosave)),
+                None => (None, None, None, None),
             }
         };
+        // Forced save on leave (task 4.1); outside the sessions lock.
+        if let Some(doc) = doc {
+            let _ = doc.lock().unwrap().save().map(|bytes| persistence::write_snapshot(&session_id.0, &bytes));
+        }
+        persistence::touch_meta(&session_id.0);
         if let Some(topic) = topic {
             let _ = self.bus.unsubscribe(&topic).await;
         }
         if let Some(reader) = reader {
             reader.abort();
+        }
+        if let Some(autosave) = autosave {
+            autosave.abort();
         }
         self.op_log.lock().unwrap().remove(session_id);
         info!(session_id = %session_id, "left session");
@@ -296,6 +359,73 @@ impl SessionManager {
             session_id: session_id.clone(),
         });
         Ok(())
+    }
+
+    /// Write every active session's snapshot + metadata to disk (clean
+    /// shutdown, task 4.1).
+    pub fn persist_all(&self) {
+        let entries: Vec<(String, String, Arc<Mutex<Document>>)> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions
+                .iter()
+                .map(|(id, session)| (id.0.clone(), session.title.clone(), session.doc.clone()))
+                .collect()
+        };
+        for (id, title, doc) in entries {
+            if let Ok(bytes) = doc.lock().unwrap().save() {
+                let _ = persistence::write_snapshot(&id, &bytes);
+            }
+            let _ = persistence::upsert_meta(&id, &title);
+        }
+    }
+
+    /// Load a session's document from its disk snapshot, falling back to an
+    /// empty document on a missing or corrupt file (task 4.3).
+    fn load_doc_from_disk_or_empty(session_id: &SessionId) -> Document {
+        if let Some(bytes) = persistence::load_snapshot_bytes(&session_id.0) {
+            match Document::load(&bytes) {
+                Ok(doc) => return doc,
+                Err(error) => warn!(session_id = %session_id, %error, "disk snapshot corrupt, starting empty"),
+            }
+        }
+        Document::new()
+    }
+
+    /// Background task: flush the session's snapshot ~1 s after its last
+    /// local edit (task 4.1). The sender is held by the active session; its
+    /// drop (leave) closes the channel and ends the task.
+    fn spawn_autosave(session_id: SessionId, doc: Arc<Mutex<Document>>) -> (watch::Sender<Instant>, JoinHandle<()>) {
+        let (tx, mut rx) = watch::channel(Instant::now());
+        let handle = tokio::spawn(async move {
+            let mut flushed = true; // nothing dirty yet: the first edit arms the timer
+            loop {
+                if !flushed {
+                    if tokio::time::timeout(AUTOSAVE_DEBOUNCE, rx.changed()).await.is_err() {
+                        // idle for a full debounce window: flush once
+                        let _ = doc.lock().unwrap().save().map(|bytes| persistence::write_snapshot(&session_id.0, &bytes));
+                        persistence::touch_meta(&session_id.0);
+                        flushed = true;
+                    } else if rx.has_changed().unwrap_or(false) {
+                        // another edit arrived; keep the window open
+                    } else {
+                        break; // sender dropped: session gone
+                    }
+                } else if rx.changed().await.is_err() {
+                    break; // session dropped
+                } else {
+                    flushed = false;
+                }
+            }
+        });
+        (tx, handle)
+    }
+
+    /// Bump the autosave debounce timer for a session after a local edit.
+    fn bump_autosave(&self, session_id: &SessionId) {
+        let Some(tx) = self.sessions.lock().unwrap().get(session_id).map(|session| session.debounce_tx.clone()) else {
+            return;
+        };
+        let _ = tx.send(Instant::now());
     }
 
     /// List active sessions.
@@ -334,8 +464,10 @@ impl SessionManager {
             op_bytes: op_bytes.to_vec(),
             author: self.peer_id.clone(),
             seq,
+            op_json: None,
         };
         self.publish(&topic, &TopicMessage::Op(wire)).await?;
+        self.bump_autosave(session_id);
         Ok(())
     }
 
@@ -387,6 +519,7 @@ impl SessionManager {
             op_bytes: op_bytes.clone(),
             author: self.peer_id.clone(),
             seq: op_seq,
+            op_json: Some(op_json.to_owned()),
         };
         self.publish(&topic, &TopicMessage::Op(wire)).await?;
 
@@ -397,6 +530,7 @@ impl SessionManager {
             text: text_after,
             author: self.peer_id.clone(),
         });
+        self.bump_autosave(session_id);
         Ok(())
     }
 
@@ -545,7 +679,7 @@ impl SessionManager {
                         let _ = events.send(AppEvent::RemoteChange {
                             session_id: session_id.clone(),
                             op_bytes: wire.op_bytes.clone(),
-                            op_json: None,
+                            op_json: wire.op_json.clone(),
                             text: doc.lock().unwrap().text(),
                             author: wire.author.clone(),
                         });
@@ -588,11 +722,15 @@ impl SessionManager {
                         snapshot,
                         vv: _,
                     } if sid == session_id.as_str() && requester == peer_id => {
-                        if let Ok(mut d) = doc.lock() {
-                            if d.is_empty() && !snapshot.is_empty() {
-                                if let Ok(loaded) = Document::load(&snapshot) {
-                                    *d = loaded;
-                                    debug!(session_id = %session_id, "loaded snapshot from peer");
+                        // Merge the peer's snapshot into whatever we already
+                        // have (task 4.3: a disk-loaded document is "our" base
+                        // and must not be replaced wholesale). Loro's import is
+                        // idempotent, so a stale or equal snapshot is a no-op
+                        // and a fresher one converges without duplicating text.
+                        if !snapshot.is_empty() {
+                            if let Ok(d) = doc.lock() {
+                                if d.apply_remote(&snapshot).is_ok() {
+                                    debug!(session_id = %session_id, "merged peer snapshot into session document");
                                 }
                             }
                         }
@@ -611,6 +749,7 @@ impl SessionManager {
                                 op_bytes: op.bytes.clone(),
                                 author: op.author.clone(),
                                 seq: op.seq,
+                                op_json: None,
                             };
                             let bytes = TopicMessage::Op(wire).to_bytes().unwrap_or_default();
                             let _ = bus.publish(&topic, &bytes).await;
