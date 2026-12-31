@@ -5,7 +5,7 @@
 
 use crdt::{
     AttrValue, Attrs, Document, ATTR_BOLD, ATTR_CODE, ATTR_HEADING, ATTR_ITALIC, ATTR_LINK,
-    ATTR_STRIKE, ATTR_UNDERLINE,
+    ATTR_LIST, ATTR_STRIKE, ATTR_UNDERLINE,
 };
 use loro::{LoroValue, TextDelta};
 
@@ -545,4 +545,95 @@ fn export_html_wraps_marks_and_heading_export_text_is_plain() {
     let plain = doc.export_text();
     assert_eq!(plain, text);
     assert!(!plain.contains('<') && !plain.contains('>'));
+}
+
+/// Task 2.5: wrap_list stores the `list` attribute and export_html emits
+/// `<ul>`/`<ol>` blocks (one `<li>` per contiguous run in the flat model).
+#[test]
+fn wrap_list_bullet_renders_ul_and_unwrap_restores_paragraph() {
+    let doc = base_doc();
+    doc.delete(0, BASE.chars().count()).unwrap();
+    let items = "milk\\neggs";
+    doc.insert(0, items, &Attrs::new()).unwrap();
+
+    doc.wrap_list(0, items.chars().count(), "bullet").unwrap();
+    let html = doc.export_html();
+    assert!(html.contains("<ul>"), "bullet list must emit <ul>: {html}");
+    assert!(html.contains("</ul>"), "bullet list must emit </ul>: {html}");
+    assert!(
+        html.contains("<li>") && html.contains("</li>"),
+        "list body must be wrapped in <li>: {html}"
+    );
+    assert!(html.contains("milk") && html.contains("eggs"), "list text survives export: {html}");
+    assert!(!html.contains("<p>"), "wrapped run must not emit <p>: {html}");
+
+    // Segment view: the `list` attribute really landed on the range.
+    let segs = segments(&doc);
+    assert_eq!(
+        attr(&segs[0].1, ATTR_LIST),
+        Some(&AttrValue::Str("bullet".to_string())),
+        "list attr must be present on the wrapped range"
+    );
+
+    doc.unwrap_list(0, items.chars().count()).unwrap();
+    let restored = doc.export_html();
+    assert!(restored.contains("<p>"), "unwrapped text must return to <p>: {restored}");
+    assert!(!restored.contains("<ul>"), "no <ul> after unwrap: {restored}");
+    assert_eq!(
+        attr(&segments(&doc)[0].1, ATTR_LIST),
+        None,
+        "list attr must be gone after unwrap"
+    );
+}
+
+/// Task 2.5: ordered kind maps to `<ol>`.
+#[test]
+fn ordered_list_renders_ol() {
+    let doc = Document::new();
+    doc.insert(0, "one", &Attrs::new()).unwrap();
+    doc.wrap_list(0, 3, "ordered").unwrap();
+
+    let html = doc.export_html();
+    assert!(html.contains("<ol>") && html.contains("</ol>"), "ordered list must emit <ol>: {html}");
+    assert!(!html.contains("<ul>"), "ordered list must not emit <ul>: {html}");
+}
+
+/// Task 2.5: convergence — wrap_list bytes from one forked replica apply
+/// cleanly on the other and fingerprints match.
+#[test]
+fn wrap_list_converges_across_forked_replicas() {
+    let base = base_doc();
+    let a = base_replica(&base);
+    let b = base_replica(&base);
+
+    let bytes = a.wrap_list(0, BASE.chars().count(), "bullet").unwrap();
+    b.apply_remote(&bytes).unwrap();
+    let a_html = a.export_html();
+    let b_html = b.export_html();
+    assert_eq!(a_html, b_html, "mirror lists must converge to the same HTML");
+    assert!(a.export() == b.export(), "raw fingerprints must match too");
+
+    // Idempotence: re-applying the same wrap changes nothing.
+    b.apply_remote(&bytes).unwrap();
+    assert_eq!(b.export_html(), a_html);
+}
+
+/// Task 2.5: a range mid-text can be wrapped; outside the range stays plain.
+#[test]
+fn wrap_list_partial_range_only_marks_run() {
+    let doc = base_doc();
+    let total = BASE.chars().count();
+    // Wrap "Hello" (0..5), leave " world" plain.
+    doc.wrap_list(0, 5, "bullet").unwrap();
+    let html = doc.export_html();
+    assert!(
+        html.contains("<ul>") && html.contains("Hello</li>"),
+        "wrapped run must become <ul><li>: {html}"
+    );
+    assert!(html.contains("<p> world</p>"), "plain run must remain <p>: {html}");
+    let segs = segments(&doc);
+    let list_on_hello = segs.iter().any(|(t, a)| t.contains("Hello") && attr(a, ATTR_LIST).is_some());
+    assert!(list_on_hello, "`list` attr must sit on the Hello run");
+    doc.unwrap_list(0, 5).unwrap();
+    assert!(!doc.export_html().contains("<ul>"), "unwrap must remove the list: {html:?}");
 }

@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Editor, EditorContent, useEditor } from "@tiptap/react";
+import { clampPm, plainIndexOfPmPos, pmPosOfPlainIndex } from "./position-mapper";
 import StarterKit from "@tiptap/starter-kit";
 import Link from "@tiptap/extension-link";
 import Placeholder from "@tiptap/extension-placeholder";
@@ -23,7 +24,11 @@ type DocOp =
   | { kind: "insert"; pos: number; text: string; attrs: Record<string, string> }
   | { kind: "delete"; pos: number; len: number }
   | { kind: "format"; pos: number; len: number; attrs: Record<string, string> }
-  | { kind: "unformat"; pos: number; len: number; keys: string[] };
+  | { kind: "unformat"; pos: number; len: number; keys: string[] }
+  /** Task 2.5: wrap a plain range in a bullet/ordered list (plain-text coords). */
+  | { kind: "wrap_list"; pos: number; len: number; list_kind: "bullet" | "ordered" }
+  /** Task 2.5: remove the list attribute from a range (plain-text coords). */
+  | { kind: "unwrap_list"; pos: number; len: number; list_kind: "bullet" | "ordered" };
 
 interface RemoteOp {
   session_id: string;
@@ -41,29 +46,38 @@ interface Props {
   onOp: (opJson: string) => void;
 }
 
-const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-
 const commonPrefixLen = (a: string, b: string): number => {
+  const ac = Array.from(a);
+  const bc = Array.from(b);
+  const n = Math.min(ac.length, bc.length);
   let i = 0;
-  const n = Math.min(a.length, b.length);
-  while (i < n && a[i] === b[i]) i++;
+  while (i < n && ac[i] === bc[i]) i++;
   return i;
 };
 
 const commonSuffixLen = (a: string, b: string, prefix: number): number => {
+  const ac = Array.from(a);
+  const bc = Array.from(b);
+  const max = Math.min(ac.length, bc.length) - prefix;
   let i = 0;
-  const max = Math.min(a.length, b.length) - prefix;
-  while (i < max && a[a.length - 1 - i] === b[b.length - 1 - i]) i++;
+  while (i < max && ac[ac.length - 1 - i] === bc[bc.length - 1 - i]) i++;
   return i;
 };
 
-/** Emit fine-grained insert/delete ops for a text change (task 1.2). */
-function diffOps(oldText: string, newText: string): DocOp[] {
+/** Emit fine-grained insert/delete ops for a text change (task 1.2; exported for unit tests 1.4).
+ *
+ * Positions are Unicode scalar (char) indices in the document's plain-text coordinate
+ * (Loro `get_text` coords, task 1.5): iterate code points, not UTF-16 units — astral
+ * chars (emoji) count as one position unit and don't shift later indices.
+ */
+export function diffOps(oldText: string, newText: string): DocOp[] {
+  const oldChars = Array.from(oldText);
+  const newChars = Array.from(newText);
+  if (oldChars.length === newChars.length && oldChars.every((c, i) => c === newChars[i])) return [];
   const prefix = commonPrefixLen(oldText, newText);
-  const oldSuffixStart = oldText.length - commonSuffixLen(oldText, newText, prefix);
-  const newSuffixStart = newText.length - commonSuffixLen(oldText, newText, prefix);
-  const removed = oldText.slice(prefix, oldSuffixStart);
-  const inserted = newText.slice(prefix, newSuffixStart);
+  const suffix = commonSuffixLen(oldText, newText, prefix);
+  const removed = oldChars.slice(prefix, oldChars.length - suffix);
+  const inserted = newChars.slice(prefix, newChars.length - suffix).join("");
   const ops: DocOp[] = [];
   if (removed.length > 0) ops.push({ kind: "delete", pos: prefix, len: removed.length });
   if (inserted.length > 0)
@@ -126,8 +140,7 @@ const sameActive = (a: ActiveState, b: ActiveState): boolean =>
   a.bulletList === b.bulletList &&
   a.orderedList === b.orderedList;
 
-export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
-  const lastTextRef = useRef<string>("");
+export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {  const lastTextRef = useRef<string>("");
   const lastAppliedRef = useRef<string>("");
   const dispatchingRef = useRef<boolean>(false);
   // Toolbar highlight lives in state, not a ref: a ref write never re-renders,
@@ -235,6 +248,11 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
     const text = editor.getText();
     let projected = text;
     const tr = editor.state.tr;
+    const doc = editor.state.doc;
+    /** Plain-text (Loro char) index → PM position in the live doc (task 1.5). */
+    const toPm = (plainIdx: number): number => clampPm(doc, pmPosOfPlainIndex(doc, plainIdx));
+    const pmEndOf = (plainPos: number, plainLen: number): number =>
+      Math.max(toPm(plainPos), clampPm(doc, pmPosOfPlainIndex(doc, plainPos + plainLen)));
 
     // `heading` is a block node; every other key is a mark (task 2.3).
     const applyAttr = (
@@ -270,9 +288,9 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
             break;
           }
           case "insert": {
-            const pos = clamp(op.pos, 0, text.length);
+            const pos = toPm(op.pos);
             tr.insertText(op.text, pos);
-            projected = text.slice(0, pos) + op.text + text.slice(pos);
+            projected = text.slice(0, op.pos) + op.text + text.slice(op.pos);
             if (op.attrs && Object.keys(op.attrs).length > 0) {
               for (const [k, v] of Object.entries(op.attrs)) {
                 applyAttr(tr, pos, op.text.length, k, v);
@@ -281,36 +299,65 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
             break;
           }
           case "delete": {
-            const pos = clamp(op.pos, 0, text.length);
-            const len = Math.min(op.len, text.length - pos);
-            if (len > 0) tr.delete(pos, pos + len);
-            projected = text.slice(0, pos) + text.slice(pos + len);
+            const pos = toPm(op.pos);
+            const end = pmEndOf(op.pos, op.len);
+            if (end > pos) tr.delete(pos, end);
+            projected = text.slice(0, op.pos) + text.slice(op.pos + op.len);
             break;
           }
           case "format": {
-            const pos = clamp(op.pos, 0, text.length);
-            const len = Math.min(op.len, text.length - pos);
-            if (len > 0)
+            const pos = toPm(op.pos);
+            const end = pmEndOf(op.pos, op.len);
+            if (end > pos)
               for (const [k, v] of Object.entries(op.attrs)) {
-                applyAttr(tr, pos, len, k, v);
+                applyAttr(tr, pos, end - pos, k, v);
               }
             break;
           }
           case "unformat": {
-            const pos = clamp(op.pos, 0, text.length);
-            const len = Math.min(op.len, text.length - pos);
-            const end = pos + len;
-            if (len > 0)
+            const pos = toPm(op.pos);
+            const end = pmEndOf(op.pos, op.len);
+            if (end > pos)
               for (const k of op.keys) {
                 if (k === "heading") {
                   const paragraph = editor.state.schema.nodes.paragraph;
                   if (paragraph) tr.setBlockType(pos, end, paragraph);
                   continue;
                 }
+                if (k === "list") {
+                  // Task 2.5: best-effort remote unwrap — toggle removes the list
+                  // node when the range is wrapped (PM has no mark to unmark).
+                  editor.chain().focus().setTextSelection({ from: pos, to: end }).toggleBulletList().run();
+                  continue;
+                }
                 const mt = markType(k);
                 if (!mt) continue;
                 tr.removeMark(pos, end, mt);
               }
+            break;
+          }
+          case "wrap_list": {
+            // Task 2.5: wrap a plain-text range in a list block (PM node wrap).
+            const pos = toPm(op.pos);
+            const end = pmEndOf(op.pos, op.len);
+            if (end > pos) {
+              editor
+                .chain()
+                .focus()
+                .setTextSelection({ from: pos, to: end })
+                [op.list_kind === "ordered" ? "toggleOrderedList" : "toggleBulletList"]()
+                .run();
+            }
+            break;
+          }
+          case "unwrap_list": {
+            // Task 2.5 (best-effort remote side): `list` is a PM block node, not a
+            // mark — the toggle command removes the wrapping list node when active.
+            const pos = toPm(op.pos);
+            const end = pmEndOf(op.pos, op.len);
+            if (end > pos) {
+              editor.chain().focus().setTextSelection({ from: pos, to: end }).toggleBulletList().run();
+            }
             break;
           }
         }
@@ -346,8 +393,8 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
       if (!editor || !sessionId) return;
       const wasActive = editor.isActive(mark);
       const { from, to } = editor.state.selection;
-      const pos = from;
-      const len = Math.max(0, to - from);
+      const pos = plainIndexOfPmPos(editor.state.doc, from);
+      const len = Math.max(0, plainIndexOfPmPos(editor.state.doc, to) - pos);
       editor.chain().focus().toggleMark(mark).run();
       if (len === 0) return;
       if (wasActive) {
@@ -378,8 +425,8 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
       if (!editor || !sessionId) return;
       const wasActive = editor.isActive("heading", { level });
       const { from, to } = editor.state.selection;
-      const pos = from;
-      const len = Math.max(0, to - from);
+      const pos = plainIndexOfPmPos(editor.state.doc, from);
+      const len = Math.max(0, plainIndexOfPmPos(editor.state.doc, to) - pos);
       editor.chain().focus().toggleHeading({ level: level as 1 | 2 | 3 }).run();
       if (len === 0) return;
       if (wasActive) {
@@ -391,25 +438,37 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
     [editor, sessionId, ship],
   );
 
-  /** Toggle a list; lists are nodes too — not shipped yet (task 2.5). */
+  /** Toggle a list; lists are nodes — ship wrap/unwrap in plain-text coords (task 2.5). */
   const toggleList = useCallback(
     (kind: "bulletList" | "orderedList") => {
-      if (!editor) return;
+      if (!editor || !sessionId) return;
+      const listKind = kind === "bulletList" ? "bullet" : "ordered";
+      const wasActive = editor.isActive(kind);
+      const { from, to } = editor.state.selection;
+      const pos = plainIndexOfPmPos(editor.state.doc, from);
+      const len = Math.max(0, plainIndexOfPmPos(editor.state.doc, to) - pos);
       editor
         .chain()
         .focus()
+        .setTextSelection({ from: pos, to: len + pos })
         [kind === "bulletList" ? "toggleBulletList" : "toggleOrderedList"]()
         .run();
+      if (len === 0) return;
+      if (wasActive) {
+        ship({ kind: "unwrap_list", pos, len, list_kind: listKind });
+      } else {
+        ship({ kind: "wrap_list", pos, len, list_kind: listKind });
+      }
     },
-    [editor],
+    [editor, sessionId, ship],
   );
 
   /** Strip every mark from the selection (task 2.2). */
   const clearMarks = useCallback(() => {
     if (!editor || !sessionId) return;
     const { from, to } = editor.state.selection;
-    const pos = from;
-    const len = Math.max(0, to - from);
+    const pos = plainIndexOfPmPos(editor.state.doc, from);
+    const len = Math.max(0, plainIndexOfPmPos(editor.state.doc, to) - pos);
     editor.chain().focus().unsetAllMarks().run();
     if (len === 0) return;
     ship({ kind: "unformat", pos, len, keys: [...MARK_KEYS, "link", "heading"] });
@@ -427,12 +486,13 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
       editor.chain().focus().extendMarkRange("link").unsetLink().run();
     }
     const { from, to } = editor.state.selection;
-    const len = Math.max(0, to - from);
+    const pos = plainIndexOfPmPos(editor.state.doc, from);
+    const len = Math.max(0, plainIndexOfPmPos(editor.state.doc, to) - pos);
     if (len === 0) return;
     if (url) {
-      ship({ kind: "format", pos: from, len, attrs: { link: url } });
+      ship({ kind: "format", pos, len, attrs: { link: url } });
     } else {
-      ship({ kind: "unformat", pos: from, len, keys: ["link"] });
+      ship({ kind: "unformat", pos, len, keys: ["link"] });
     }
   }, [editor, sessionId, ship]);
 
@@ -532,3 +592,5 @@ export function TipTapEditor({ sessionId, remoteOp, onOp }: Props) {
     </div>
   );
 }
+
+export default TipTapEditor;

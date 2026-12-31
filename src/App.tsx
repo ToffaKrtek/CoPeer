@@ -1,12 +1,14 @@
 //! App shell (task 6): sidebar with session controls + peer list, main TipTap
 //! editor. Bridges Tauri commands/events from task 5 to the editor adapter.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import "./editor/editor.css";
-import { TipTapEditor } from "./editor/TipTapEditor";
+/** Task 6.3 honest split: the whole @tiptap/* + editor module is a separate chunk
+ *  loaded only when a session is opened (editor mounts), so the app shell stays light. */
+const TipTapEditor = lazy(() => import("./editor/TipTapEditor").then((m) => ({ default: m.TipTapEditor })));
 
 interface SessionInfo {
   sessionId: string;
@@ -226,7 +228,9 @@ export default function App() {
               <h3 className="editor-title">{activeTitle || sessionId}</h3>
               <span className="editor-subtitle mono">{sessionId}</span>
             </header>
-            <TipTapEditor sessionId={sessionId} remoteOp={remoteOp} onOp={shipOp} />
+            <Suspense fallback={<p className="empty">Loading editor…</p>}>
+              <TipTapEditor sessionId={sessionId} remoteOp={remoteOp} onOp={shipOp} />
+            </Suspense>
           </>
         ) : (
           <p className="empty">Create or join a session to start editing.</p>

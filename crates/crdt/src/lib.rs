@@ -36,13 +36,17 @@ pub const ATTR_CODE: &str = "code";
 /// CRDT document is a single rich-text stream, so block structure is carried
 /// alongside the marks (task 2.3).
 pub const ATTR_HEADING: &str = "heading";
+/// Attribute key for a list block; the value is the list kind (`"bullet"` or
+/// `"ordered"`). Like headings, lists ride on the text stream as a block
+/// attribute instead of a node container (task 2.5).
+pub const ATTR_LIST: &str = "list";
 
 /// Mark keys Loro does not know about out of the box.
 ///
 /// Loro ships rich-text defaults for bold/italic/underline/link/highlight/
 /// comment/code only; any other key must be declared before it can be used as
 /// a mark.
-const EXTRA_STYLE_KEYS: [&str; 2] = [ATTR_STRIKE, ATTR_HEADING];
+const EXTRA_STYLE_KEYS: [&str; 3] = [ATTR_STRIKE, ATTR_HEADING, ATTR_LIST];
 
 /// Declare every mark key this document uses on `doc`.
 ///
@@ -127,6 +131,11 @@ impl Attrs {
     /// Heading with the given level (1..=3 by convention).
     pub fn heading(level: &str) -> Self {
         Self::new().with_str(ATTR_HEADING, level)
+    }
+
+    /// List block of the given kind (`"bullet"` or `"ordered"`).
+    pub fn list(kind: &str) -> Self {
+        Self::new().with_str(ATTR_LIST, kind)
     }
 
     /// Sets a boolean attribute (e.g. `bold`).
@@ -223,6 +232,19 @@ impl Document {
             }
         }
         self.updates_since(before)
+    }
+
+    /// Wraps the plain-text range `[pos, pos + len)` in a list block of `kind`
+    /// (`"bullet"` or `"ordered"`). The list rides on the text stream as the
+    /// `list` block attribute (task 2.5); convergence is mark convergence.
+    /// Returns the operation bytes (Loro update) to publish.
+    pub fn wrap_list(&self, pos: usize, len: usize, kind: &str) -> Result<Vec<u8>> {
+        self.format(pos, len, &Attrs::list(kind))
+    }
+
+    /// Removes the list attribute from `[pos, pos + len)`. Idempotent.
+    pub fn unwrap_list(&self, pos: usize, len: usize) -> Result<Vec<u8>> {
+        self.unformat(pos, len, &[ATTR_LIST])
     }
 
     /// Full-content replace: clear the document then insert `text` with `attrs`.
@@ -370,8 +392,8 @@ impl Document {
     /// are merged into one block. Text is escaped, so the result is safe to
     /// embed in a document.
     pub fn export_html(&self) -> String {
-        // (heading level, inner HTML) per block, in document order.
-        let mut blocks: Vec<(Option<String>, String)> = Vec::new();
+        // (heading level, list kind, inner HTML) per block, in document order.
+        let mut blocks: Vec<(Option<String>, Option<String>, String)> = Vec::new();
 
         for segment in &self.text.to_delta() {
             let TextDelta::Insert { insert, attributes } = segment else {
@@ -383,6 +405,10 @@ impl Document {
                 .unwrap_or_default();
 
             let level = match attrs.get(ATTR_HEADING) {
+                Some(LoroValue::String(s)) => Some(s.as_str().to_owned()),
+                _ => None,
+            };
+            let list = match attrs.get(ATTR_LIST) {
                 Some(LoroValue::String(s)) => Some(s.as_str().to_owned()),
                 _ => None,
             };
@@ -406,23 +432,31 @@ impl Document {
                 }
             }
 
-            let continues_block = blocks.last().is_some_and(|(current, _)| *current == level);
+            let continues_block = blocks
+                .last()
+                .is_some_and(|(current_level, current_list, _)| {
+                    *current_level == level && *current_list == list
+                });
             if continues_block {
                 blocks
                     .last_mut()
                     .expect("block checked above")
-                    .1
+                    .2
                     .push_str(&html);
             } else {
-                blocks.push((level, html));
+                blocks.push((level, list, html));
             }
         }
 
         let mut out = String::new();
-        for (level, inner) in &blocks {
+        for (level, list, inner) in &blocks {
             match level.as_deref().and_then(heading_level) {
                 Some(level) => out.push_str(&format!("<h{level}>{inner}</h{level}>")),
-                None => out.push_str(&format!("<p>{inner}</p>")),
+                None => match list.as_deref() {
+                    Some("ordered") => out.push_str(&format!("<ol><li>{inner}</li></ol>")),
+                    Some(_) => out.push_str(&format!("<ul><li>{inner}</li></ul>")),
+                    None => out.push_str(&format!("<p>{inner}</p>")),
+                },
             }
         }
         out

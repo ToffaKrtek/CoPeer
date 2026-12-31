@@ -124,6 +124,11 @@ pub enum DocumentOp {
     Unformat { pos: usize, len: usize, keys: Vec<String> },
     /// Full-content replace (used by the adapter when a fine delta is hard).
     SetText { text: String },
+    /// Wraps the plain-text range in a list block of `list_kind` (`"bullet"` |
+    /// `"ordered"`). Positions are Unicode scalar indices (task 2.5).
+    WrapList { pos: usize, len: usize, list_kind: String },
+    /// Removes the list attribute from the range (task 2.5).
+    UnwrapList { pos: usize, len: usize, list_kind: String },
 }
 
 impl Default for DocumentOp {
@@ -509,6 +514,12 @@ impl SessionManager {
                 doc.lock().unwrap().unformat(pos, len, &ks)?
             }
             DocumentOp::SetText { text } => doc.lock().unwrap().set_text(&text, &Attrs::new())?,
+            DocumentOp::WrapList { pos, len, list_kind } => {
+                doc.lock().unwrap().wrap_list(pos, len, &list_kind)?
+            }
+            DocumentOp::UnwrapList { pos, len, .. } => {
+                doc.lock().unwrap().unwrap_list(pos, len)?
+            }
         };
 
         self.push_op(session_id, &self.peer_id, op_seq, &op_bytes);
